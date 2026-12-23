@@ -1,0 +1,11 @@
+[package]
+name = "clipwright-core"
+description = "Timeline model, editing operations, project files and export planning for Clipwright"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

@@ -1,1 +1,86 @@
-# IMovie
+# Clipwright
+
+A free, open-source desktop video editor for Linux, written in Rust with a C
+media layer on top of FFmpeg. Clipwright is an independent project. It is not
+made by, endorsed by, or affiliated with Apple, and it does not reuse any Apple
+code, artwork or trademarks. Its layout follows the common pattern of desktop
+editors: media bin, preview, and a timeline.
+
+## Features
+
+- Import MP4, MOV, MKV, WebM, AVI and similar files that have a video stream
+- Timeline with clips laid end to end, a ruler, zoom, and a playhead
+- Split at the playhead, trim either edge by dragging or with `[` / `]`,
+  delete, and reorder clips by dragging
+- Undo and redo for every edit (drag edits are recorded as one step)
+- Preview frames decoded by FFmpeg, with play/pause and frame stepping
+- Projects saved as readable JSON (`*.clipwright.json`)
+- Export to H.264/AAC MP4 through FFmpeg, with clips trimmed, scaled to the
+  project frame size, and silence added for clips that have no audio
+
+## Layout
+
+```
+crates/clipwright-core    Pure Rust: timeline model, edits and undo, project file,
+                          export planning (no media decoding, fast to test)
+crates/clipwright-media   Rust wrapper over the C layer (probe, frame decoding)
+crates/clipwright-app     The desktop app (egui/eframe) and the `clipwright` binary
+native/clipwright_media.c C implementation over libavformat/libavcodec/libswscale
+native/clipwright_media.h C interface, documented in the header
+```
+
+Export is planned as an argument vector and run by the `ffmpeg` command-line
+tool. No shell is involved, so file names with spaces or quotes are safe.
+
+## Building
+
+Requirements (Debian/Ubuntu):
+
+```sh
+sudo apt install build-essential pkg-config \
+  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+  ffmpeg libxkbcommon-x11-0 libgl1 libegl1
+```
+
+Then:
+
+```sh
+cargo build --release
+./target/release/clipwright                 # start with an empty project
+./target/release/clipwright a.mp4 b.mov     # import and place files on the timeline
+```
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| Space | Play / pause |
+| Left / Right | Previous / next frame (Shift: 1 second) |
+| Home | Go to start |
+| S | Split the clip at the playhead |
+| [ / ] | Trim the selected clip's start / end to the playhead |
+| Delete / Backspace | Delete the selected clip |
+| Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) | Undo / redo |
+| Ctrl+S | Save project |
+
+## Testing
+
+```sh
+cargo test --workspace
+```
+
+The media and export tests generate small clips with the `ffmpeg` command-line
+tool and skip themselves when it is not installed.
+
+## Limits of this version
+
+- One video track with an optional audio track per clip. No transitions,
+  titles, effects, or separate audio lanes yet.
+- Preview decodes on the UI thread, so playback can drop frames at high
+  resolutions.
+- Timeline thumbnails are not drawn yet; clips show their name and duration.
+- Export uses H.264 at CRF 20 with fixed settings. There are no options yet.
+
+## License
+
+Not yet chosen. Add a LICENSE file before distributing a release.

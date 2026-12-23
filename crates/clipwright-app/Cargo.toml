@@ -1,0 +1,18 @@
+[package]
+name = "clipwright-app"
+description = "Clipwright: a free, open-source desktop video editor for Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "clipwright"
+path = "src/main.rs"
+
+[dependencies]
+clipwright-core = { path = "../clipwright-core" }
+clipwright-media = { path = "../clipwright-media" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = "0.38"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+serde_json.workspace = true
