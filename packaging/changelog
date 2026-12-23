@@ -1,3 +1,14 @@
+clipwright (0.4.0-1) unstable; urgency=medium
+
+  * "+" between main-track clips opens the transition picker for that cut.
+  * Trim by dragging the edge of any clip, including overlay and sound clips;
+    the length shows in the status bar while dragging.
+  * Trim handles on the selected clip.
+  * Effects tab: three new looks (Cinematic, Warm sunset, Cool night) plus
+    Retro print and Pixel art, and a list of every effect to add one at a time.
+
+ -- Clipwright contributors <noreply@example.invalid>  Wed, 23 Dec 2026 12:00:00 +0000
+
 clipwright (0.3.0-1) unstable; urgency=medium
 
   * 65 transitions in groups (58 built in, 7 pattern transitions) and new

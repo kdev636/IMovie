@@ -119,3 +119,12 @@ sound is not previewed live while you scrub.
   appear in the preview too. Sound effects are heard in the preview because the
   preview uses the export's sound mix.
 
+## Editing shortcuts
+
+- Click the **+** between two main-track clips to choose a transition for that cut.
+  A cut with a transition shows **T**.
+- Drag the left or right edge of any clip to trim it. Overlay and sound clips move
+  their start with the left edge. The length shows in the status bar while dragging.
+- The Effects tab has one-click looks and an **All effects** list that adds a single
+  effect to the selected clip.
+

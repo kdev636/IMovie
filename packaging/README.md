@@ -14,7 +14,7 @@ curl https://sh.rustup.rs -sSf | sh -s -- -y && . "$HOME/.cargo/env"
 git clone https://github.com/kdev636/IMovie
 cd IMovie && git checkout claude/cool-brown-ukso0c
 packaging/build-deb.sh
-sudo apt install ./dist/clipwright_0.3.0-1_amd64.deb
+sudo apt install ./dist/clipwright_0.4.0-1_amd64.deb
 ```
 
 If `build-deb.sh` fails with a missing `libav*` package, the FFmpeg development

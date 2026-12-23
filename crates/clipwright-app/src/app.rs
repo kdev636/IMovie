@@ -49,7 +49,8 @@ const THUMB_H: u32 = 106;
 
 const RULER_H: f32 = 24.0;
 const PAD: f32 = 12.0;
-const HANDLE_PX: f32 = 7.0;
+const HANDLE_PX: f32 = 9.0;
+const PLUS_RADIUS: f32 = 10.0;
 const MIN_ZOOM: f32 = 10.0;
 const MAX_ZOOM: f32 = 240.0;
 const PREVIEW_MAX: (f64, f64) = (960.0, 540.0);
@@ -67,6 +68,40 @@ type Step = (&'static str, &'static [(&'static str, f64)]);
 
 /// One-click looks for the Effects tab: (name, description, steps).
 const LOOKS: &[(&str, &str, &[Step])] = &[
+    (
+        "Cinematic",
+        "Muted colour, gentle contrast, dark edges",
+        &[
+            ("color", &[("contrast", 1.15), ("saturation", 0.85)]),
+            ("vignette", &[]),
+        ],
+    ),
+    (
+        "Warm sunset",
+        "Warmer colour with richer tones",
+        &[
+            ("warmth", &[("warmth", 0.5)]),
+            ("color", &[("saturation", 1.15)]),
+        ],
+    ),
+    (
+        "Cool night",
+        "Blue tint and a darker image",
+        &[
+            ("warmth", &[("warmth", -0.5)]),
+            ("color", &[("brightness", -0.05)]),
+        ],
+    ),
+    (
+        "Retro print",
+        "Fewer colour levels with grain",
+        &[("posterize", &[("levels", 6.0)]), ("grain", &[])],
+    ),
+    (
+        "Pixel art",
+        "Large blocky pixels",
+        &[("pixelate", &[("block", 12.0)])],
+    ),
     (
         "Punchy",
         "More contrast and colour",
@@ -177,6 +212,8 @@ enum Gesture {
         orig_in: f64,
         orig_out: f64,
         max_out: f64,
+        overlay: bool,
+        orig_start: f64,
         before: Timeline,
     },
 }
@@ -1280,6 +1317,47 @@ impl ClipwrightApp {
             }
             ui.add_space(6.0);
         }
+
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("ALL EFFECTS")
+                .small()
+                .strong()
+                .color(TEXT_DIM),
+        );
+        ui.label(egui::RichText::new("Adds one effect with its default values.").color(TEXT_DIM));
+        ui.add_space(4.0);
+        let (on_main, audio_lane) = {
+            let tl = self.editor.timeline();
+            (
+                tl.main_indices().contains(&index),
+                tl.clips[index].is_audio_lane(),
+            )
+        };
+        let specs: Vec<&'static effects::EffectSpec> = REGISTRY
+            .iter()
+            .filter(|s| match s.stage {
+                Stage::Video => !audio_lane,
+                Stage::Overlay => !on_main && !audio_lane,
+                Stage::Audio => true,
+            })
+            .collect();
+        let width = ui.available_width();
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height().max(120.0))
+            .show(ui, |ui| {
+                for spec in specs {
+                    if ui
+                        .add(egui::Button::new(spec.name).min_size(Vec2::new(width, 26.0)))
+                        .clicked()
+                    {
+                        match self.editor.add_effect(index, spec.id) {
+                            Ok(_) => self.set_status(format!("Added {}.", spec.name)),
+                            Err(e) => self.set_status(format!("Effect: {e}")),
+                        }
+                    }
+                }
+            });
     }
 
     fn apply_look(&mut self, index: usize, name: &str, steps: &[Step]) {
@@ -1874,6 +1952,26 @@ impl ClipwrightApp {
             _ => 0.0,
         };
 
+        // "+" markers between main-track clips. Click one to choose a transition for that cut.
+        let main_order = tl.main_indices();
+        let plus_spots: Vec<(usize, Pos2, bool)> = items
+            .iter()
+            .filter(|it| !it.overlay && !it.audio_lane && main_order.first() != Some(&it.index))
+            .map(|it| {
+                (
+                    it.index,
+                    Pos2::new(it.rect.left(), main_lane.center().y),
+                    tl.clips[it.index].transition_in.is_some(),
+                )
+            })
+            .collect();
+        let plus_at = |p: Pos2| {
+            plus_spots
+                .iter()
+                .find(|(_, c, _)| c.distance(p) <= PLUS_RADIUS + 4.0)
+                .map(|(i, _, _)| *i)
+        };
+
         for it in &items {
             let mut r = it.rect;
             if moving == Some(it.index) || moving_overlay == Some(it.index) {
@@ -1941,6 +2039,31 @@ impl ClipwrightApp {
             }
         }
 
+        if let Some(sel) = self.selected {
+            if let Some(it) = items.iter().find(|it| it.index == sel) {
+                for x in [it.rect.left(), it.rect.right()] {
+                    let grip = Rect::from_center_size(
+                        Pos2::new(x, it.rect.center().y),
+                        Vec2::new(4.0, (it.rect.height() * 0.5).min(30.0)),
+                    );
+                    painter.rect_filled(grip, 2.0, TEXT);
+                }
+            }
+        }
+        for &(_, c, has_transition) in &plus_spots {
+            let fill = if has_transition { ACCENT } else { CARD_BG };
+            painter.circle_filled(c, PLUS_RADIUS, fill);
+            painter.circle_stroke(c, PLUS_RADIUS, Stroke::new(1.5, TEXT));
+            let label = if has_transition { "T" } else { "+" };
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(14.0),
+                TEXT,
+            );
+        }
+
         let px = x_of(self.playhead);
         painter.line_segment(
             [Pos2::new(px, ruler.top()), Pos2::new(px, rect.bottom())],
@@ -1960,11 +2083,32 @@ impl ClipwrightApp {
         if response.drag_started() {
             if let Some(p) = press {
                 match (p.y < ruler.bottom(), hit(p)) {
+                    (false, _) if plus_at(p).is_some() => {}
                     (false, Some(it)) if lanes_contain(p) => {
                         let index = it.index;
                         let clip = tl.clips[index].clone();
                         self.selected = Some(index);
-                        if it.overlay {
+                        let near_left = (p.x - it.rect.left()).abs() <= HANDLE_PX;
+                        let near_right = (p.x - it.rect.right()).abs() <= HANDLE_PX;
+                        if near_left || near_right {
+                            let max_out = match self.durations.get(&clip.source) {
+                                Some(d) if matches!(clip.kind, ClipKind::Media) => {
+                                    d.max(clip.src_out)
+                                }
+                                _ => clip.src_out,
+                            };
+                            self.gesture = Gesture::Trim {
+                                index,
+                                left: near_left,
+                                press_x: p.x,
+                                orig_in: clip.src_in,
+                                orig_out: clip.src_out,
+                                max_out,
+                                overlay: it.overlay,
+                                orig_start: starts[index],
+                                before: tl.clone(),
+                            };
+                        } else if it.overlay {
                             self.gesture = Gesture::MoveOverlay {
                                 index,
                                 press_x: p.x,
@@ -1972,33 +2116,10 @@ impl ClipwrightApp {
                                 before: tl.clone(),
                             };
                         } else {
-                            let selected_edge = self.selected == Some(index);
-                            let on_left =
-                                selected_edge && (p.x - it.rect.left()).abs() <= HANDLE_PX;
-                            let on_right =
-                                selected_edge && (p.x - it.rect.right()).abs() <= HANDLE_PX;
-                            if on_left || on_right {
-                                let max_out = match self.durations.get(&clip.source) {
-                                    Some(d) if matches!(clip.kind, ClipKind::Media) => {
-                                        d.max(clip.src_out)
-                                    }
-                                    _ => clip.src_out,
-                                };
-                                self.gesture = Gesture::Trim {
-                                    index,
-                                    left: on_left,
-                                    press_x: p.x,
-                                    orig_in: clip.src_in,
-                                    orig_out: clip.src_out,
-                                    max_out,
-                                    before: tl.clone(),
-                                };
-                            } else {
-                                self.gesture = Gesture::MoveMain {
-                                    from: index,
-                                    press_x: p.x,
-                                };
-                            }
+                            self.gesture = Gesture::MoveMain {
+                                from: index,
+                                press_x: p.x,
+                            };
                         }
                     }
                     _ => self.gesture = Gesture::Scrub,
@@ -2022,22 +2143,40 @@ impl ClipwrightApp {
                 orig_in,
                 orig_out,
                 max_out,
+                overlay,
+                orig_start,
                 ..
             } => {
                 if response.dragged() {
                     if let Some(p) = latest {
                         let dt = ((p.x - press_x) / zoom) as f64;
+                        let mut length = None;
                         self.editor.edit_untracked(|tl| {
                             if let Some(clip) = tl.clips.get_mut(index) {
                                 if left {
-                                    clip.src_in =
-                                        (orig_in + dt).clamp(0.0, orig_out - MIN_CLIP_SECONDS);
+                                    // Overlay and sound clips keep their place on the timeline,
+                                    // so when the left edge moves the start moves with the cut.
+                                    let lowest = if overlay {
+                                        (orig_in - orig_start).max(0.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let new_in =
+                                        (orig_in + dt).clamp(lowest, orig_out - MIN_CLIP_SECONDS);
+                                    clip.src_in = new_in;
+                                    if overlay {
+                                        clip.start = (orig_start + (new_in - orig_in)).max(0.0);
+                                    }
                                 } else {
                                     clip.src_out =
                                         (orig_out + dt).clamp(orig_in + MIN_CLIP_SECONDS, max_out);
                                 }
+                                length = Some(clip.duration());
                             }
                         });
+                        if let Some(len) = length {
+                            self.set_status(format!("Trimmed to {}", fmt_clock(len)));
+                        }
                     }
                 }
             }
@@ -2100,18 +2239,32 @@ impl ClipwrightApp {
             }
         } else if response.clicked() {
             if let Some(p) = response.interact_pointer_pos() {
-                self.playing = false;
-                self.playhead = t_of(p.x).min(total);
-                if p.y >= ruler.bottom() {
-                    self.selected = hit(p).map(|it| it.index);
+                if let Some(index) = plus_at(p) {
+                    self.selected = Some(index);
+                    self.left_tab = LeftTab::Transitions;
+                    self.set_status("Pick a transition for this cut.");
+                } else {
+                    self.playing = false;
+                    self.playhead = t_of(p.x).min(total);
+                    if p.y >= ruler.bottom() {
+                        self.selected = hit(p).map(|it| it.index);
+                    }
                 }
             }
         }
 
         if response.hovered() {
+            if let Some(p) = latest {
+                if plus_at(p).is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+        if response.hovered() {
             if let (Some(p), Some(i)) = (latest, self.selected) {
-                if let Some(it) = items.iter().find(|it| it.index == i && !it.overlay) {
+                if let Some(it) = items.iter().find(|it| it.index == i) {
                     if lanes_contain(p)
+                        && plus_at(p).is_none()
                         && ((p.x - it.rect.left()).abs() <= HANDLE_PX
                             || (p.x - it.rect.right()).abs() <= HANDLE_PX)
                     {
