@@ -64,6 +64,33 @@ fn drawtext_escape(text: &str) -> String {
         .collect()
 }
 
+/// A 3x3 colour matrix: rows are the output red, green and blue, columns the input.
+pub type ChannelMatrix = [[f64; 3]; 3];
+pub const IDENTITY: ChannelMatrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// Maps every colour to a green image that follows its brightness.
+pub const NIGHT_VISION: ChannelMatrix = [[0.2, 0.6, 0.2], [0.2, 0.7, 0.2], [0.1, 0.4, 0.1]];
+/// Exchanges red and blue.
+pub const SWAP_RED_BLUE: ChannelMatrix = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]];
+
+/// Blends two matrices: `s` = 0 gives `a`, `s` = 1 gives `b`.
+pub fn blend_matrix(a: &ChannelMatrix, b: &ChannelMatrix, s: f64) -> ChannelMatrix {
+    let mut m = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            m[r][c] = a[r][c] * (1.0 - s) + b[r][c] * s;
+        }
+    }
+    m
+}
+
+/// The FFmpeg `colorchannelmixer` options for a matrix.
+pub fn channel_matrix_args(m: &ChannelMatrix) -> String {
+    format!(
+        "rr={:.4}:rg={:.4}:rb={:.4}:gr={:.4}:gg={:.4}:gb={:.4}:br={:.4}:bg={:.4}:bb={:.4}",
+        m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]
+    )
+}
+
 /// The colour matrix that blends a picture toward sepia by `s` (0..1).
 /// Used by both the FFmpeg export and the preview, so they agree.
 pub fn sepia_matrix(s: f64) -> String {
@@ -234,6 +261,88 @@ fn picture_effect(effect: &Effect, w: u32, h: u32, time_var: &str) -> (Vec<Strin
                 ));
             }
         }
+        "emboss" => {
+            if at0("on") > 0.5 {
+                pre.push("format=yuv420p".into());
+                pre.push(
+                    "convolution=-2 -1 0 -1 1 1 0 1 2:-2 -1 0 -1 1 1 0 1 2:-2 -1 0 -1 1 1 0 1 2:-2 -1 0 -1 1 1 0 1 2:1:1:1:1:0.5:0.5:0.5:0.5".into(),
+                );
+            }
+        }
+        "edgedetect" => {
+            if at0("on") > 0.5 {
+                pre.push("format=yuv420p".into());
+                pre.push(
+                    "convolution=-1 -1 -1 -1 8 -1 -1 -1 -1:-1 -1 -1 -1 8 -1 -1 -1 -1:-1 -1 -1 -1 8 -1 -1 -1 -1:-1 -1 -1 -1 8 -1 -1 -1 -1:1:1:1:1:0:0:0:0".into(),
+                );
+            }
+        }
+        "solarize" => {
+            let l = at0("level").round();
+            if l < 254.5 {
+                let f = format!("if(gte(val,{l:.0}),255-val,val)");
+                pre.push("format=rgb24".into());
+                pre.push(format!("lutrgb=r='{f}':g='{f}':b='{f}'"));
+                pre.push("format=yuv420p".into());
+            }
+        }
+        "threshold" => {
+            let l = at0("level").round();
+            if l > 0.5 {
+                let f = format!("if(gte(val,{l:.0}),255,0)");
+                pre.push("format=rgb24".into());
+                pre.push(format!("lutrgb=r='{f}':g='{f}':b='{f}'"));
+                pre.push("format=yuv420p".into());
+            }
+        }
+        "hflip" => {
+            if at0("on") > 0.5 {
+                pre.push("hflip".into());
+            }
+        }
+        "scanlines" => {
+            let s = at0("strength");
+            if s > 0.001 {
+                pre.push(format!(
+                    "geq=lum='p(X,Y)*(1-{s:.4}*mod(Y,2))':cb='cb(X,Y)':cr='cr(X,Y)'"
+                ));
+            }
+        }
+        "rgbsplit" => {
+            let o = at0("offset").round();
+            if o > 0.5 {
+                pre.push(format!("rgbashift=rh={o:.0}:bh={:.0}", -o));
+            }
+        }
+        "nightvision" => {
+            let s = at0("strength");
+            if s > 0.001 {
+                pre.push("format=rgb24".into());
+                pre.push(format!(
+                    "colorchannelmixer={}",
+                    channel_matrix_args(&blend_matrix(&IDENTITY, &NIGHT_VISION, s))
+                ));
+                pre.push("format=yuv420p".into());
+            }
+        }
+        "letterbox" => {
+            let b = at0("size");
+            if b > 0.001 {
+                pre.push(format!(
+                    "drawbox=x=0:y=0:w=iw:h=ih*{b:.4}:color=black:t=fill,drawbox=x=0:y=ih*(1-{b:.4}):w=iw:h=ih*{b:.4}:color=black:t=fill"
+                ));
+            }
+        }
+        "swapchannels" => {
+            if at0("on") > 0.5 {
+                pre.push("format=rgb24".into());
+                pre.push(format!(
+                    "colorchannelmixer={}",
+                    channel_matrix_args(&SWAP_RED_BLUE)
+                ));
+                pre.push("format=yuv420p".into());
+            }
+        }
         _ => {}
     }
     let _ = v;
@@ -275,6 +384,40 @@ fn audio_effect(effect: &Effect) -> Vec<String> {
             if effect.value("on") > 0.5 {
                 out.push("highpass=f=300".into());
                 out.push("lowpass=f=3400".into());
+            }
+        }
+        "chorus" => {
+            if effect.value("on") > 0.5 {
+                out.push("chorus=0.6:0.8:40:0.4:0.25:2".into());
+            }
+        }
+        "flanger" => {
+            if effect.value("on") > 0.5 {
+                out.push("flanger=delay=0:depth=2:speed=0.5".into());
+            }
+        }
+        "tremolo" => {
+            let d = effect.value("depth");
+            if d > 0.001 {
+                out.push(format!("tremolo=f=5:d={d:.3}"));
+            }
+        }
+        "vibrato" => {
+            let d = effect.value("depth");
+            if d > 0.001 {
+                out.push(format!("vibrato=f=5:d={d:.3}"));
+            }
+        }
+        "bitcrush" => {
+            let bits = effect.value("bits").round();
+            if bits < 15.5 {
+                out.push(format!("acrusher=bits={bits:.0}:mode=log"));
+            }
+        }
+        "muffle" => {
+            let c = effect.value("cutoff").round();
+            if c < 3999.5 {
+                out.push(format!("lowpass=f={c:.0}"));
             }
         }
         _ => {}

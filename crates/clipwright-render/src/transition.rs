@@ -109,6 +109,33 @@ fn pick(kind: &str, x: usize, y: usize, w: usize, h: usize, p: f64) -> Pick {
             Some(p > 0.25 + 0.5 * (((4.0 * px / wf).floor() + (4.0 * py / hf).floor()) % 2.0))
         }
         "zigzagrows" => Some(p > 0.5 * (0.5 + 0.5 * (2.0 * PI * 4.0 * py / hf).sin())),
+        "diamond" => Some(
+            p > ((px - wf / 2.0).abs() / (wf / 2.0) + (py - hf / 2.0).abs() / (hf / 2.0)) / 2.0,
+        ),
+        "hstripes" => Some(p > (py * 6.0 / hf) % 1.0),
+        "vstripes" => Some(p > (px * 6.0 / wf) % 1.0),
+        "rings" => Some(
+            p > ((px - wf / 2.0).hypot(py - hf / 2.0) / (wf / 2.0).hypot(hf / 2.0) * 4.0) % 1.0,
+        ),
+        "wavecols" => Some(p > 0.5 * (0.5 + 0.5 * (2.0 * PI * 4.0 * px / wf).sin())),
+        "diagstripes" => Some(p > ((px + py) * 5.0 / (wf + hf)) % 1.0),
+        "antidiag" => Some(p > ((px - py + hf) * 5.0 / (wf + hf)) % 1.0),
+        "dither" => Some(p > (px * 0.618034 + py * 0.755) % 1.0),
+        "bricks" => Some(
+            p > 0.5 * (((6.0 * px / wf).floor() + (6.0 * py / hf).floor()) % 2.0)
+                + 0.25 * ((12.0 * py / hf).floor() % 2.0),
+        ),
+        "checkerfine" => {
+            Some(p > 0.5 * (((16.0 * px / wf).floor() + (16.0 * py / hf).floor()) % 2.0))
+        }
+        "cornergrow" => Some(p > (px / wf).max(py / hf)),
+        "cornergrow2" => Some(p > (1.0 - (px + 0.5) / wf).max(1.0 - (py + 0.5) / hf)),
+        "wavebands" => Some(
+            p > 0.5
+                + 0.25 * (2.0 * PI * 2.0 * px / wf).sin()
+                + 0.25 * (2.0 * PI * 3.0 * py / hf).sin(),
+        ),
+        "cornerdiag" => Some(p > (px / wf + py / hf) / 2.0),
         _ => None,
     };
     if let Some(on) = pattern {

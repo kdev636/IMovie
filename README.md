@@ -132,3 +132,15 @@ sound is not previewed live while you scrub.
   transitions (zoom in, distance, grey fade and wind) show a plain cross dissolve in
   the preview; the export uses FFmpeg's own version.
 
+## More effects and transitions (0.6)
+
+- **Picture effects (live preview and export):** emboss, edge outline, solarise,
+  black and white threshold, flip horizontally, scan lines, colour split, night
+  vision, letterbox bars, swap red and blue.
+- **Sound effects (export and the sound preview):** chorus, flanger, tremolo,
+  vibrato, bit crush, muffled sound.
+- **Transitions (79 in total):** 14 new pattern transitions: diamond, horizontal and
+  vertical stripes, ripple rings, wave columns, diagonal stripes, dither, bricks,
+  fine checker, corner grow (two versions), wave bands and corner diagonal. All
+  14 show in the live preview.
+

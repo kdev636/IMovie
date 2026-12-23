@@ -70,12 +70,12 @@ fn export(editor: &Editor, output: &Path) {
 }
 
 #[test]
-fn picker_offers_65_unique_transitions_in_groups() {
-    assert_eq!(TRANSITIONS.len(), 65);
+fn picker_offers_79_unique_transitions_in_groups() {
+    assert_eq!(TRANSITIONS.len(), 79);
     let ids: HashSet<&str> = TRANSITIONS.iter().map(|t| t.id).collect();
-    assert_eq!(ids.len(), 65, "transition ids must be unique");
+    assert_eq!(ids.len(), 79, "transition ids must be unique");
     let names: HashSet<&str> = TRANSITIONS.iter().map(|t| t.name).collect();
-    assert_eq!(names.len(), 65, "transition names must be unique");
+    assert_eq!(names.len(), 79, "transition names must be unique");
     for t in TRANSITIONS {
         assert!(!t.group.is_empty());
         assert!(transition_spec(t.id).is_some());
@@ -139,6 +139,22 @@ fn every_new_effect_exports() {
         ("vflip", "on", 1.0),
         ("echo", "delay", 300.0),
         ("telephone", "on", 1.0),
+        ("emboss", "on", 1.0),
+        ("edgedetect", "on", 1.0),
+        ("solarize", "level", 128.0),
+        ("threshold", "level", 128.0),
+        ("hflip", "on", 1.0),
+        ("scanlines", "strength", 0.5),
+        ("rgbsplit", "offset", 4.0),
+        ("nightvision", "strength", 0.8),
+        ("letterbox", "size", 0.1),
+        ("swapchannels", "on", 1.0),
+        ("chorus", "on", 1.0),
+        ("flanger", "on", 1.0),
+        ("tremolo", "depth", 0.5),
+        ("vibrato", "depth", 0.5),
+        ("bitcrush", "bits", 6.0),
+        ("muffle", "cutoff", 800.0),
     ];
     for &(id, param, value) in cases {
         let mut editor = Editor::new(Timeline::new());

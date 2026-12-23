@@ -7,6 +7,7 @@
 //! only" in `supports` are not previewed yet.
 
 use clipwright_core::effects::{Effect, Param};
+use clipwright_core::{blend_matrix, ChannelMatrix, IDENTITY, NIGHT_VISION, SWAP_RED_BLUE};
 
 mod transition;
 pub use transition::{is_directional, transition};
@@ -56,6 +57,16 @@ pub fn supports(id: &str) -> bool {
             | "warmth"
             | "posterize"
             | "pixelate"
+            | "emboss"
+            | "edgedetect"
+            | "solarize"
+            | "threshold"
+            | "hflip"
+            | "scanlines"
+            | "rgbsplit"
+            | "nightvision"
+            | "letterbox"
+            | "swapchannels"
     )
 }
 
@@ -156,6 +167,60 @@ fn apply(frame: &mut Frame, effect: &Effect, t: f64) {
             let block = at(&effect.param("block"));
             if block > 1.5 {
                 pixelate(frame, block);
+            }
+        }
+        "emboss" => {
+            if at(&effect.param("on")) > 0.5 {
+                convolve(frame, &EMBOSS, 128.0);
+            }
+        }
+        "edgedetect" => {
+            if at(&effect.param("on")) > 0.5 {
+                convolve(frame, &EDGE, 0.0);
+            }
+        }
+        "solarize" => {
+            let level = at(&effect.param("level"));
+            map_channels(frame, |v| if v >= level { 255.0 - v } else { v });
+        }
+        "threshold" => {
+            let level = at(&effect.param("level"));
+            if level > 0.5 {
+                map_channels(frame, |v| if v >= level { 255.0 } else { 0.0 });
+            }
+        }
+        "hflip" => {
+            if at(&effect.param("on")) > 0.5 {
+                flip_horizontal(frame);
+            }
+        }
+        "scanlines" => {
+            let s = at(&effect.param("strength")).clamp(0.0, 1.0);
+            if s > 0.001 {
+                scanlines(frame, s);
+            }
+        }
+        "rgbsplit" => {
+            let o = at(&effect.param("offset")).round().max(0.0) as usize;
+            if o > 0 {
+                rgb_split(frame, o);
+            }
+        }
+        "nightvision" => {
+            let s = at(&effect.param("strength")).clamp(0.0, 1.0);
+            if s > 0.001 {
+                channel_mix(frame, &blend_matrix(&IDENTITY, &NIGHT_VISION, s));
+            }
+        }
+        "letterbox" => {
+            let b = at(&effect.param("size")).clamp(0.0, 0.5);
+            if b > 0.001 {
+                letterbox(frame, b);
+            }
+        }
+        "swapchannels" => {
+            if at(&effect.param("on")) > 0.5 {
+                channel_mix(frame, &SWAP_RED_BLUE);
             }
         }
         "opacity" => {
@@ -453,5 +518,111 @@ pub fn pixelate(frame: &mut Frame, block: f64) {
             bx = ex;
         }
         by = ey;
+    }
+}
+
+const EMBOSS: [f64; 9] = [-2.0, -1.0, 0.0, -1.0, 1.0, 1.0, 0.0, 1.0, 2.0];
+const EDGE: [f64; 9] = [-1.0, -1.0, -1.0, -1.0, 8.0, -1.0, -1.0, -1.0, -1.0];
+
+/// 3x3 convolution on each colour channel, edges clamped, then `bias` added.
+pub fn convolve(frame: &mut Frame, kernel: &[f64; 9], bias: f64) {
+    let (w, h) = (frame.width as isize, frame.height as isize);
+    let src = frame.rgba.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [bias; 3];
+            for ky in 0..3 {
+                for kx in 0..3 {
+                    let sx = (x + kx - 1).clamp(0, w - 1) as usize;
+                    let sy = (y + ky - 1).clamp(0, h - 1) as usize;
+                    let i = (sy * frame.width + sx) * 4;
+                    let k = kernel[(ky * 3 + kx) as usize];
+                    for c in 0..3 {
+                        acc[c] += k * src[i + c] as f64;
+                    }
+                }
+            }
+            let o = (y as usize * frame.width + x as usize) * 4;
+            for c in 0..3 {
+                frame.rgba[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Applies the same function to every colour channel of every pixel.
+pub fn map_channels(frame: &mut Frame, f: impl Fn(f64) -> f64) {
+    for px in frame.rgba.chunks_exact_mut(4) {
+        for c in &mut px[..3] {
+            *c = f(*c as f64).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+pub fn flip_horizontal(frame: &mut Frame) {
+    let w = frame.width;
+    for row in frame.rgba.chunks_exact_mut(w * 4) {
+        for x in 0..w / 2 {
+            let (a, b) = (x * 4, (w - 1 - x) * 4);
+            for c in 0..4 {
+                row.swap(a + c, b + c);
+            }
+        }
+    }
+}
+
+/// Darkens every other row by `s`.
+pub fn scanlines(frame: &mut Frame, s: f64) {
+    let w = frame.width;
+    for (y, row) in frame.rgba.chunks_exact_mut(w * 4).enumerate() {
+        if y % 2 == 1 {
+            for c in row
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| i % 4 != 3)
+                .map(|(_, c)| c)
+            {
+                *c = (*c as f64 * (1.0 - s)).round() as u8;
+            }
+        }
+    }
+}
+
+/// Moves the red channel right and the blue channel left by `o` pixels, clamped at the edges.
+pub fn rgb_split(frame: &mut Frame, o: usize) {
+    let (w, h) = (frame.width, frame.height);
+    let src = frame.rgba.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let xr = x.saturating_sub(o);
+            let xb = (x + o).min(w - 1);
+            let i = (y * w + x) * 4;
+            frame.rgba[i] = src[(y * w + xr) * 4];
+            frame.rgba[i + 2] = src[(y * w + xb) * 4 + 2];
+        }
+    }
+}
+
+/// Multiplies each pixel's colour by a 3x3 matrix.
+pub fn channel_mix(frame: &mut Frame, m: &ChannelMatrix) {
+    for px in frame.rgba.chunks_exact_mut(4) {
+        let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+        for c in 0..3 {
+            let v = m[c][0] * r + m[c][1] * g + m[c][2] * b;
+            px[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Blacks out the top and bottom `b` share of the frame.
+pub fn letterbox(frame: &mut Frame, b: f64) {
+    let (w, h) = (frame.width, frame.height);
+    let bar = (h as f64 * b).round() as usize;
+    for y in 0..h {
+        if y < bar || y >= h - bar {
+            for px in frame.rgba[y * w * 4..(y + 1) * w * 4].chunks_exact_mut(4) {
+                px[..3].fill(0);
+            }
+        }
     }
 }

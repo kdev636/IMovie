@@ -1,3 +1,14 @@
+clipwright (0.6.0-1) unstable; urgency=medium
+
+  * 30 new effects and transitions. Picture: emboss, edge outline, solarise,
+    black and white threshold, flip horizontally, scan lines, colour split,
+    night vision, letterbox bars, swap red and blue. Sound: chorus, flanger,
+    tremolo, vibrato, bit crush, muffled sound.
+  * 14 new pattern transitions: diamond, stripes, rings, waves, dither, bricks,
+    fine checker, corner grows and corner diagonal.
+
+ -- Clipwright contributors <noreply@example.invalid>  Wed, 23 Dec 2026 12:00:00 +0000
+
 clipwright (0.5.0-1) unstable; urgency=medium
 
   * Live preview shows transitions while the playhead moves through a cut, with
