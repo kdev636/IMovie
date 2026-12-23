@@ -5,7 +5,7 @@
 
 use clipwright_core::effects::{Effect, Param, Transition};
 use clipwright_core::export::{ffmpeg_args, ExportSettings};
-use clipwright_core::{ClipKind, Editor, Timeline};
+use clipwright_core::{Editor, Timeline};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

@@ -1,6 +1,7 @@
 //! Clipwright: a free, open-source desktop video editor for Linux.
 
 mod app;
+mod audio;
 
 use eframe::egui;
 

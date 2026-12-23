@@ -2,7 +2,8 @@
 //!
 //! Track 0 is the main track. Its clips play back to back, and a clip with a
 //! transition overlaps the clip before it by the transition's length. Overlay
-//! tracks (1 and up) place each clip at an explicit `start`.
+//! tracks (1 and up) place each clip at an explicit `start`. The audio lane
+//! ([`AUDIO_TRACK`]) holds sound-only clips placed the same way.
 
 use crate::effects::{Effect, Transition};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,10 @@ use std::path::PathBuf;
 
 /// Shortest clip (in seconds) the editor will produce.
 pub const MIN_CLIP_SECONDS: f64 = 0.04;
+
+/// Track number of the audio lane. Clips here play sound only: they are placed
+/// at `start` like overlay clips, but are never drawn as pictures.
+pub const AUDIO_TRACK: u32 = u32::MAX;
 
 /// What a clip shows. Media clips read a file. Title and solid clips are generated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -67,6 +72,11 @@ fn default_true() -> bool {
 }
 
 impl Clip {
+    /// True for clips on the audio lane under the video.
+    pub fn is_audio_lane(&self) -> bool {
+        self.track == AUDIO_TRACK
+    }
+
     pub fn duration(&self) -> f64 {
         self.src_out - self.src_in
     }

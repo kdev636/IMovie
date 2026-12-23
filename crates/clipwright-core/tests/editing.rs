@@ -116,7 +116,10 @@ fn export_plan_trims_scales_and_substitutes_silence() {
         graph.contains("anullsrc=r=48000:cl=stereo"),
         "clip without audio gets silence"
     );
-    assert!(graph.contains("[rv0][ra0][rv1][ra1]concat=n=2:v=1:a=1[mainv][maina]"));
+    assert!(
+        graph.contains("[rv0][rv1]concat=n=2:v=1:a=0[mainv]")
+            && graph.contains("[ra0][ra1]concat=n=2:v=0:a=1[maina]")
+    );
     // Paths stay as separate arguments, never inside a shell string.
     assert!(joined
         .windows(2)

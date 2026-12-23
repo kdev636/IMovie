@@ -264,3 +264,12 @@ Not done:
 - Shape masks, point tracking, nested sequences, speed ramps, LUT import,
   auto-ducking, and transitions in the preview.
 - Packaging (Flatpak, AppImage, .deb) and a chosen licence.
+
+### Audio lane (added after the phases above)
+
+- Done: a sound-only lane under the video (`AUDIO_TRACK`), sound file import, waveforms,
+  gain and fades, mixed into the export with the same FFmpeg graph used for preview,
+  and played through the system output (rodio). Tested end to end: a tone placed at
+  2 s is silent before and audible after in the rendered MP4.
+- Still open: ducking, per-clip meters, live (sample-accurate) sync between the
+  preview picture and sound, and extracting sound from a video onto the audio lane.

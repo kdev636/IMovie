@@ -6,12 +6,12 @@
 //! Arguments are returned as a vector, never a shell string, so file names
 //! with spaces or quotes are safe.
 
-use crate::effects::{spec, Effect, Stage};
+use crate::effects::{spec, Effect, Stage, Transition};
 use crate::project::Project;
 use crate::timeline::{Clip, ClipKind, EditError, Timeline};
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportSettings {
@@ -284,6 +284,125 @@ fn generated_source(kind: &ClipKind, w: u32, h: u32, fps: u32, dur: f64) -> Stri
 }
 
 /// Produces the ffmpeg arguments (excluding the program name) that render the timeline.
+/// Input arguments for every media clip, and the input index of each clip.
+fn media_inputs(timeline: &Timeline) -> (Vec<OsString>, Vec<Option<usize>>) {
+    let mut args: Vec<OsString> = Vec::new();
+    let mut input_of = vec![None; timeline.clips.len()];
+    let mut inputs = 0usize;
+    for (i, clip) in timeline.clips.iter().enumerate() {
+        if matches!(clip.kind, ClipKind::Media) {
+            args.push("-i".into());
+            args.push(clip.source.clone().into_os_string());
+            input_of[i] = Some(inputs);
+            inputs += 1;
+        }
+    }
+    (args, input_of)
+}
+
+/// Main-track clips grouped into runs. Clips joined by a transition form one run.
+fn main_runs(timeline: &Timeline) -> Vec<Vec<usize>> {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for i in timeline.main_indices() {
+        match runs.last_mut() {
+            Some(run) if timeline.clips[i].transition_in.is_some() => run.push(i),
+            _ => runs.push(vec![i]),
+        }
+    }
+    runs
+}
+
+/// The transition into a clip. A clip without one joins with a zero-length fade.
+fn transition_into(clip: &Clip) -> Transition {
+    clip.transition_in.clone().unwrap_or(Transition {
+        kind: "fade".into(),
+        duration: 0.0,
+    })
+}
+
+/// One clip's sound as a filter chain ending in `[out]`. `start` places the
+/// chain on the timeline, for overlay and audio-lane clips.
+fn clip_sound(clip: &Clip, input: Option<usize>, out: &str, start: Option<f64>) -> String {
+    let dur = clip.duration();
+    let afx = join_filters(&clip_audio_filters(clip, dur));
+    let delay = start
+        .map(|s| format!(",adelay={}:all=1", (s * 1000.0).round() as i64))
+        .unwrap_or_default();
+    match (matches!(clip.kind, ClipKind::Media) && clip.has_audio, input) {
+        (true, Some(inp)) => format!(
+            "[{inp}:a]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS,\
+             aformat=sample_rates=48000:channel_layouts=stereo{afx}{delay}[{out}]",
+            clip.src_in, clip.src_out
+        ),
+        _ => format!(
+            "anullsrc=r=48000:cl=stereo,atrim=duration={dur:.6},asetpts=PTS-STARTPTS{afx}{delay}[{out}]"
+        ),
+    }
+}
+
+/// The whole sound of the timeline: main clips joined with their transitions,
+/// then overlay and audio-lane clips at their start times, mixed to `[outa]`.
+fn sound_graph(
+    timeline: &Timeline,
+    input_of: &[Option<usize>],
+    starts: &[f64],
+    loudness: Option<f64>,
+) -> Vec<String> {
+    let mut g: Vec<String> = Vec::new();
+    for i in timeline.main_indices() {
+        g.push(clip_sound(
+            &timeline.clips[i],
+            input_of[i],
+            &format!("a{i}"),
+            None,
+        ));
+    }
+    let mut run_labels: Vec<String> = Vec::new();
+    for (r, run) in main_runs(timeline).iter().enumerate() {
+        let mut acc = format!("a{}", run[0]);
+        for &j in &run[1..] {
+            let d = transition_into(&timeline.clips[j]).duration;
+            let next = format!("xa{j}");
+            g.push(format!("[{acc}][a{j}]acrossfade=d={d:.6}[{next}]"));
+            acc = next;
+        }
+        let ra = format!("ra{r}");
+        g.push(format!("[{acc}]anull[{ra}]"));
+        run_labels.push(ra);
+    }
+    let joined: String = run_labels.iter().map(|l| format!("[{l}]")).collect();
+    g.push(format!(
+        "{joined}concat=n={}:v=0:a=1[maina]",
+        run_labels.len()
+    ));
+
+    // Overlay clips with sound, and every audio-lane clip, placed at their start.
+    let mut mix = vec!["maina".to_string()];
+    for (i, clip) in timeline.clips.iter().enumerate() {
+        let placed = clip.track > 0 && (clip.is_audio_lane() || clip.has_audio);
+        if placed {
+            let label = format!("oa{i}");
+            g.push(clip_sound(clip, input_of[i], &label, Some(starts[i])));
+            mix.push(label);
+        }
+    }
+
+    if mix.len() == 1 {
+        g.push("[maina]anull[mixa]".into());
+    } else {
+        let ins: String = mix.iter().map(|l| format!("[{l}]")).collect();
+        g.push(format!(
+            "{ins}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[mixa]",
+            mix.len()
+        ));
+    }
+    match loudness {
+        Some(lufs) => g.push(format!("[mixa]loudnorm=I={lufs:.1}:TP=-1.5:LRA=11[outa]")),
+        None => g.push("[mixa]anull[outa]".into()),
+    }
+    g
+}
+
 pub fn ffmpeg_args(
     timeline: &Timeline,
     settings: &ExportSettings,
@@ -294,6 +413,7 @@ pub fn ffmpeg_args(
     }
     let (w, h, fps) = (settings.width, settings.height, settings.fps);
     let starts = timeline.starts();
+    let (inputs, input_of) = media_inputs(timeline);
 
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
@@ -302,22 +422,11 @@ pub fn ffmpeg_args(
         "error".into(),
         "-stats".into(),
     ];
-
-    // One input per media clip. Generated clips need no input.
-    let mut input_of: Vec<Option<usize>> = vec![None; timeline.clips.len()];
-    let mut inputs = 0usize;
-    for (i, clip) in timeline.clips.iter().enumerate() {
-        if matches!(clip.kind, ClipKind::Media) {
-            args.push("-i".into());
-            args.push(clip.source.clone().into_os_string());
-            input_of[i] = Some(inputs);
-            inputs += 1;
-        }
-    }
+    args.extend(inputs);
 
     let mut g: Vec<String> = Vec::new();
 
-    // Picture and sound for each main-track clip, labelled v{i} and a{i}.
+    // Picture for each main-track clip, labelled v{i}.
     for &i in &main {
         let clip = &timeline.clips[i];
         let dur = clip.duration();
@@ -339,83 +448,47 @@ pub fn ffmpeg_args(
                 g.push(format!("{src},format=yuv420p{fx}{gx}[v{i}]"));
             }
         }
-        let afx = join_filters(&clip_audio_filters(clip, dur));
-        if matches!(clip.kind, ClipKind::Media) && clip.has_audio {
-            let inp = input_of[i].unwrap_or(0);
-            g.push(format!(
-                "[{inp}:a]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS,\
-                 aformat=sample_rates=48000:channel_layouts=stereo{afx}[a{i}]",
-                clip.src_in, clip.src_out
-            ));
-        } else {
-            g.push(format!(
-                "anullsrc=r=48000:cl=stereo,atrim=duration={dur:.6},asetpts=PTS-STARTPTS{afx}[a{i}]"
-            ));
-        }
     }
 
-    // Join main clips. Clips joined by a transition form one run, chained with xfade.
-    let mut runs: Vec<Vec<usize>> = Vec::new();
-    for &i in &main {
-        match runs.last_mut() {
-            Some(run) if timeline.clips[i].transition_in.is_some() => run.push(i),
-            _ => runs.push(vec![i]),
-        }
-    }
-    let mut run_labels: Vec<(String, String)> = Vec::new();
-    for (r, run) in runs.iter().enumerate() {
+    // Join main clips with transitions. Each run becomes one picture stream.
+    let mut run_labels: Vec<String> = Vec::new();
+    for (r, run) in main_runs(timeline).iter().enumerate() {
         let first = run[0];
-        let mut acc_v = format!("v{first}");
-        let mut acc_a = format!("a{first}");
+        let mut acc = format!("v{first}");
         let mut len = timeline.clips[first].duration();
         for &j in &run[1..] {
-            let tr =
-                timeline.clips[j]
-                    .transition_in
-                    .clone()
-                    .unwrap_or(crate::effects::Transition {
-                        kind: "fade".into(),
-                        duration: 0.0,
-                    });
+            let tr = transition_into(&timeline.clips[j]);
             let d = tr.duration;
             let offset = (len - d).max(0.0);
-            let nv = format!("xv{j}");
-            let na = format!("xa{j}");
+            let next = format!("xv{j}");
             g.push(format!(
-                "[{acc_v}][v{j}]xfade=transition={}:duration={d:.6}:offset={offset:.6}[{nv}]",
+                "[{acc}][v{j}]xfade=transition={}:duration={d:.6}:offset={offset:.6}[{next}]",
                 tr.kind
             ));
-            g.push(format!("[{acc_a}][a{j}]acrossfade=d={d:.6}[{na}]"));
-            acc_v = nv;
-            acc_a = na;
+            acc = next;
             len += timeline.clips[j].duration() - d;
         }
-        let (rv, ra) = (format!("rv{r}"), format!("ra{r}"));
-        g.push(format!("[{acc_v}]null[{rv}]"));
-        g.push(format!("[{acc_a}]anull[{ra}]"));
-        run_labels.push((rv, ra));
+        let rv = format!("rv{r}");
+        g.push(format!("[{acc}]null[{rv}]"));
+        run_labels.push(rv);
     }
-    let mut concat_in = String::new();
-    for (rv, ra) in &run_labels {
-        let _ = write!(concat_in, "[{rv}][{ra}]");
-    }
+    let joined: String = run_labels.iter().map(|l| format!("[{l}]")).collect();
     g.push(format!(
-        "{concat_in}concat=n={}:v=1:a=1[mainv][maina]",
+        "{joined}concat=n={}:v=1:a=0[mainv]",
         run_labels.len()
     ));
 
-    // Overlay tracks: lower tracks first so higher tracks sit on top.
+    // Overlay tracks (not the audio lane): lower tracks first so higher tracks sit on top.
     let mut overlays: Vec<usize> = timeline
         .clips
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.track > 0)
+        .filter(|(_, c)| c.track > 0 && !c.is_audio_lane())
         .map(|(i, _)| i)
         .collect();
     overlays.sort_by_key(|&i| (timeline.clips[i].track, i));
 
     let mut base = "mainv".to_string();
-    let mut mix_audio: Vec<String> = vec!["maina".to_string()];
     for (k, &i) in overlays.iter().enumerate() {
         let clip = &timeline.clips[i];
         let start = starts[i];
@@ -444,40 +517,10 @@ pub fn ffmpeg_args(
             "[{base}][ov{i}]overlay=format=yuv420:eof_action=pass[{out}]"
         ));
         base = out;
-
-        if matches!(clip.kind, ClipKind::Media) && clip.has_audio {
-            let inp = input_of[i].unwrap_or(0);
-            let delay = (start * 1000.0).round() as i64;
-            let afx = join_filters(&clip_audio_filters(clip, dur));
-            g.push(format!(
-                "[{inp}:a]atrim=start={:.6}:end={:.6},asetpts=PTS-STARTPTS,\
-                 aformat=sample_rates=48000:channel_layouts=stereo{afx},adelay={delay}:all=1[oa{i}]",
-                clip.src_in, clip.src_out
-            ));
-            mix_audio.push(format!("oa{i}"));
-        }
     }
-
-    // Final video label.
     g.push(format!("[{base}]null[outv]"));
 
-    // Sound: mix main audio with any overlay audio, then optional loudness normalisation.
-    if mix_audio.len() == 1 {
-        g.push("[maina]anull[mixa]".into());
-    } else {
-        let mut ins = String::new();
-        for label in &mix_audio {
-            let _ = write!(ins, "[{label}]");
-        }
-        g.push(format!(
-            "{ins}amix=inputs={}:duration=first:dropout_transition=0:normalize=0[mixa]",
-            mix_audio.len()
-        ));
-    }
-    match settings.loudness {
-        Some(lufs) => g.push(format!("[mixa]loudnorm=I={lufs:.1}:TP=-1.5:LRA=11[outa]")),
-        None => g.push("[mixa]anull[outa]".into()),
-    }
+    g.extend(sound_graph(timeline, &input_of, &starts, settings.loudness));
 
     args.push("-filter_complex".into());
     args.push(g.join(";").into());
@@ -500,6 +543,48 @@ pub fn ffmpeg_args(
         args.push(part.into());
     }
     args.push(settings.output.clone().into_os_string());
+    Ok(args)
+}
+
+/// Arguments that mix only the sound of the timeline into a WAV file. The app
+/// plays this file, so what you hear matches what the export will contain.
+pub fn audio_preview_args(
+    timeline: &Timeline,
+    output: &Path,
+    loudness: Option<f64>,
+) -> Result<Vec<OsString>, EditError> {
+    if timeline.main_indices().is_empty() {
+        return Err(EditError::NothingAtPlayhead);
+    }
+    let starts = timeline.starts();
+    let (inputs, input_of) = media_inputs(timeline);
+    let mut args: Vec<OsString> = vec![
+        "-hide_banner".into(),
+        "-y".into(),
+        "-loglevel".into(),
+        "error".into(),
+    ];
+    args.extend(inputs);
+    args.push("-filter_complex".into());
+    args.push(
+        sound_graph(timeline, &input_of, &starts, loudness)
+            .join(";")
+            .into(),
+    );
+    for part in [
+        "-map",
+        "[outa]",
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-c:a",
+        "pcm_s16le",
+    ] {
+        args.push(part.into());
+    }
+    args.push(output.as_os_str().to_owned());
     Ok(args)
 }
 

@@ -1,6 +1,8 @@
 //! The Clipwright window: media bin, viewer, inspector, timeline and export.
 
+use crate::audio::{self, AudioPreview, PEAKS_PER_SECOND};
 use clipwright_core::effects::{self, Effect, Param, Stage, Transition, REGISTRY, TRANSITIONS};
+use clipwright_core::AUDIO_TRACK;
 use clipwright_core::{
     ffmpeg_args, ClipKind, Editor, ExportSettings, Project, Timeline, MIN_CLIP_SECONDS,
 };
@@ -39,6 +41,8 @@ const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(82, 68, 130),
 ];
 const OVERLAY_COLOR: Color32 = Color32::from_rgb(150, 84, 140);
+const SOUND_COLOR: Color32 = Color32::from_rgb(40, 112, 104);
+const SOUND_WAVE: Color32 = Color32::from_rgb(140, 230, 210);
 const TITLE_COLOR: Color32 = Color32::from_rgb(190, 110, 60);
 const THUMB_W: u32 = 188;
 const THUMB_H: u32 = 106;
@@ -197,6 +201,10 @@ struct Item {
     duration: f64,
     missing: bool,
     kind: ClipKind,
+    audio_lane: bool,
+    source: PathBuf,
+    has_sound: bool,
+    src_in: f64,
 }
 
 pub struct ClipwrightApp {
@@ -220,6 +228,10 @@ pub struct ClipwrightApp {
     title_text: String,
     loudness_on: bool,
     left_tab: LeftTab,
+    audio: AudioPreview,
+    peaks: HashMap<PathBuf, Vec<f32>>,
+    audio_last_pos: f64,
+    audio_warned: bool,
     status: String,
 }
 
@@ -246,6 +258,10 @@ impl ClipwrightApp {
             title_text: "Title".into(),
             loudness_on: false,
             left_tab: LeftTab::Media,
+            audio: AudioPreview::new(std::env::temp_dir().join("clipwright-preview")),
+            peaks: HashMap::new(),
+            audio_last_pos: 0.0,
+            audio_warned: false,
             status: "Import video, or drop it here. Click a card to add it to the main track, or use + overlay."
                 .into(),
         }
@@ -305,7 +321,7 @@ impl ClipwrightApp {
         let mut rejected = Vec::new();
         for path in paths {
             match probe(&path) {
-                Ok(info) if info.has_video && info.duration > 0.0 => {
+                Ok(info) if (info.has_video || info.has_audio) && info.duration > 0.0 => {
                     self.durations.insert(path.clone(), info.duration);
                     self.bin.push(BinItem {
                         path,
@@ -321,7 +337,7 @@ impl ClipwrightApp {
         let message = match (added, rejected.is_empty()) {
             (n, true) => format!("Imported {n} file(s). Click a card to add it to the main track."),
             (0, false) => format!(
-                "Could not import: {}. Files need a video stream.",
+                "Could not import: {}. Files need a video or sound stream.",
                 rejected.join(", ")
             ),
             (n, false) => format!(
@@ -336,9 +352,10 @@ impl ClipwrightApp {
         if let Some(paths) = rfd::FileDialog::new()
             .set_title("Import video")
             .add_filter(
-                "Video",
+                "Video and sound",
                 &[
                     "mp4", "mov", "mkv", "webm", "avi", "m4v", "mpg", "mpeg", "ts", "mts", "3gp",
+                    "mp3", "wav", "m4a", "aac", "ogg", "flac", "opus",
                 ],
             )
             .pick_files()
@@ -348,6 +365,10 @@ impl ClipwrightApp {
     }
 
     fn add_bin_item_to_main(&mut self, bin_index: usize) {
+        if !self.bin.get(bin_index).is_some_and(|b| b.info.has_video) {
+            self.add_bin_item_as_audio(bin_index);
+            return;
+        }
         let Some(item) = self.bin.get(bin_index) else {
             return;
         };
@@ -360,6 +381,10 @@ impl ClipwrightApp {
     }
 
     fn add_bin_item_as_overlay(&mut self, bin_index: usize) {
+        if !self.bin.get(bin_index).is_some_and(|b| b.info.has_video) {
+            self.add_bin_item_as_audio(bin_index);
+            return;
+        }
         let Some(item) = self.bin.get(bin_index) else {
             return;
         };
@@ -372,6 +397,33 @@ impl ClipwrightApp {
         self.set_status(format!(
             "Placed {name} on the overlay track at the playhead."
         ));
+    }
+
+    /// Adds a file's sound to the audio lane under the video, at the playhead.
+    fn add_bin_item_as_audio(&mut self, bin_index: usize) {
+        let Some(item) = self.bin.get(bin_index) else {
+            return;
+        };
+        let (path, duration, has_audio) =
+            (item.path.clone(), item.info.duration, item.info.has_audio);
+        let name = file_name(&path);
+        if !has_audio {
+            self.set_status(format!("{name} has no sound to add."));
+            return;
+        }
+        let index = self
+            .editor
+            .add_overlay(AUDIO_TRACK, self.playhead, path, duration, true);
+        self.selected = Some(index);
+        self.set_status(format!("Added {name} to the audio track at the playhead."));
+    }
+
+    /// Reads a file's sound peaks once, for drawing waveforms.
+    fn ensure_peaks(&mut self, path: &Path) {
+        if !self.peaks.contains_key(path) {
+            self.peaks
+                .insert(path.to_path_buf(), audio::load_peaks(path));
+        }
     }
 
     /// Decodes one thumbnail per bin item, once.
@@ -568,6 +620,64 @@ impl ClipwrightApp {
 
     // ----- playback and viewer ----------------------------------------------
 
+    /// Keeps the sound preview in step with playback. It renders the mix when the
+    /// sound changes, plays it while playing, and restarts it after a jump.
+    fn tick_audio(&mut self, ctx: &egui::Context) {
+        let key = self.audio_state_key();
+        let loudness = self.loudness_on.then_some(LOUDNESS_TARGET);
+        if self.playing {
+            if !self.audio.has_device() && !self.audio_warned {
+                self.audio_warned = true;
+                let detail = self.audio.device_error().unwrap_or("no output").to_string();
+                self.set_status(format!(
+                    "No sound output found, so the preview is silent ({detail}). The export still includes sound."
+                ));
+            }
+            let timeline = self.editor.timeline().clone();
+            if let Err(message) = self.audio.prepare(&timeline, key, loudness) {
+                self.set_status(format!("Sound preview: {message}"));
+            }
+            let jumped =
+                self.playhead < self.audio_last_pos || self.playhead - self.audio_last_pos > 0.5;
+            if jumped {
+                self.audio.stop();
+            }
+            if let Err(message) = self.audio.sync(key, self.playhead) {
+                if self.audio.has_device() {
+                    self.set_status(format!("Sound preview: {message}"));
+                }
+            }
+            if self.audio.is_rendering() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        } else {
+            self.audio.stop();
+        }
+        if let Some(message) = self.audio.poll() {
+            self.set_status(format!("Sound preview: {message}"));
+        }
+        self.audio_last_pos = self.playhead;
+    }
+
+    /// A hash of everything that changes the sound: clips, their timing, gain and fades.
+    /// Visual effects are left out, so they do not trigger a re-mix.
+    fn audio_state_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.loudness_on.hash(&mut hasher);
+        for clip in &self.editor.timeline().clips {
+            clip.track.hash(&mut hasher);
+            clip.source.hash(&mut hasher);
+            clip.has_audio.hash(&mut hasher);
+            clip.src_in.to_bits().hash(&mut hasher);
+            clip.src_out.to_bits().hash(&mut hasher);
+            clip.start.to_bits().hash(&mut hasher);
+            clip.fade_in.to_bits().hash(&mut hasher);
+            clip.fade_out.to_bits().hash(&mut hasher);
+            format!("{:?}{:?}{:?}", clip.volume, clip.transition_in, clip.kind).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     fn tick_playback(&mut self, ctx: &egui::Context) {
         if !self.playing {
             self.last_tick = None;
@@ -630,7 +740,10 @@ impl ClipwrightApp {
             let mut v: Vec<usize> = (0..tl.clips.len())
                 .filter(|&i| {
                     let c = &tl.clips[i];
-                    c.track > 0 && t >= starts[i] && t < starts[i] + c.duration()
+                    c.track > 0
+                        && !c.is_audio_lane()
+                        && t >= starts[i]
+                        && t < starts[i] + c.duration()
                 })
                 .collect();
             v.sort_by_key(|&i| (tl.clips[i].track, i));
@@ -969,9 +1082,11 @@ impl ClipwrightApp {
                 .color(TEXT_DIM),
         );
         ui.label(
-            egui::RichText::new("Click a card for the main track")
-                .small()
-                .color(TEXT_DIM),
+            egui::RichText::new(
+                "Click a video for the main track. Sound files go to the audio track.",
+            )
+            .small()
+            .color(TEXT_DIM),
         );
         ui.add_space(6.0);
         if self.bin.is_empty() {
@@ -981,8 +1096,15 @@ impl ClipwrightApp {
                     .color(TEXT_DIM),
             );
         }
+        for i in 0..self.bin.len() {
+            if self.bin[i].info.has_audio {
+                let path = self.bin[i].path.clone();
+                self.ensure_peaks(&path);
+            }
+        }
         let mut main: Option<usize> = None;
         let mut overlay: Option<usize> = None;
+        let mut audio_add: Option<usize> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, item) in self.bin.iter().enumerate() {
                 let (rect, response) =
@@ -1006,6 +1128,10 @@ impl ClipwrightApp {
                     }
                     None => {
                         painter.rect_filled(thumb, 4.0, CANVAS_BG);
+                        if let Some(peaks) = self.peaks.get(&item.path) {
+                            let per_px = peaks.len() as f64 / thumb.width() as f64;
+                            draw_waveform(painter, thumb, peaks, 0.0, per_px, SOUND_WAVE);
+                        }
                     }
                 }
                 let tx = thumb.right() + 10.0;
@@ -1032,8 +1158,15 @@ impl ClipwrightApp {
                 }
                 ui.horizontal(|ui| {
                     ui.add_space(100.0);
-                    if ui.small_button("+ overlay at playhead").clicked() {
+                    if item.info.has_video && ui.small_button("+ overlay at playhead").clicked() {
                         overlay = Some(i);
+                    }
+                    if ui
+                        .small_button("+ audio at playhead")
+                        .on_hover_text("Adds this file's sound to the audio track")
+                        .clicked()
+                    {
+                        audio_add = Some(i);
                     }
                 });
                 ui.add_space(4.0);
@@ -1041,6 +1174,9 @@ impl ClipwrightApp {
         });
         if let Some(i) = main {
             self.add_bin_item_to_main(i);
+        }
+        if let Some(i) = audio_add {
+            self.add_bin_item_as_audio(i);
         }
         if let Some(i) = overlay {
             self.add_bin_item_as_overlay(i);
@@ -1226,7 +1362,11 @@ impl ClipwrightApp {
         let lane = if clip.track == 0 {
             "Main track".to_string()
         } else {
-            format!("Overlay track {}", clip.track)
+            if clip.is_audio_lane() {
+                "Audio track".to_string()
+            } else {
+                format!("Overlay track {}", clip.track)
+            }
         };
         ui.label(
             egui::RichText::new(format!("{lane}  ·  {}", fmt_clock(clip.duration())))
@@ -1339,6 +1479,9 @@ impl ClipwrightApp {
         self.finish_slider(&resp);
         ui.separator();
 
+        if clip.is_audio_lane() {
+            return;
+        }
         ui.label(egui::RichText::new("Effects").strong());
         let overlay = clip.track > 0;
         let mut add: Option<&'static str> = None;
@@ -1589,18 +1732,33 @@ impl ClipwrightApp {
         let ruler = Rect::from_min_size(rect.min, Vec2::new(rect.width(), RULER_H));
         let body_top = rect.top() + RULER_H + 6.0;
         let body_h = rect.height() - RULER_H - 12.0;
-        let main_h = body_h * 0.56;
+        let main_h = body_h * 0.46;
+        let over_h = body_h * 0.22;
         let main_lane = Rect::from_min_max(
             Pos2::new(rect.left(), body_top),
             Pos2::new(rect.right(), body_top + main_h),
         );
         let over_lane = Rect::from_min_max(
-            Pos2::new(rect.left(), body_top + main_h + 6.0),
+            Pos2::new(rect.left(), body_top + main_h + 4.0),
+            Pos2::new(rect.right(), body_top + main_h + over_h),
+        );
+        let audio_lane = Rect::from_min_max(
+            Pos2::new(rect.left(), body_top + main_h + over_h + 8.0),
             Pos2::new(rect.right(), rect.bottom() - 6.0),
         );
         let total = self.total();
         let tl = self.editor.timeline().clone();
         let starts = tl.starts();
+
+        let sources: Vec<PathBuf> = tl
+            .clips
+            .iter()
+            .filter(|c| c.has_audio && matches!(c.kind, ClipKind::Media))
+            .map(|c| c.source.clone())
+            .collect();
+        for source in &sources {
+            self.ensure_peaks(source);
+        }
 
         let items: Vec<Item> = tl
             .clips
@@ -1608,7 +1766,13 @@ impl ClipwrightApp {
             .enumerate()
             .map(|(i, c)| {
                 let overlay = c.track > 0;
-                let lane = if overlay { over_lane } else { main_lane };
+                let lane = if c.is_audio_lane() {
+                    audio_lane
+                } else if overlay {
+                    over_lane
+                } else {
+                    main_lane
+                };
                 let xa = x_of(starts[i]);
                 let xb = x_of(starts[i] + c.duration());
                 Item {
@@ -1622,6 +1786,10 @@ impl ClipwrightApp {
                     duration: c.duration(),
                     missing: matches!(c.kind, ClipKind::Media) && !c.source.exists(),
                     kind: c.kind.clone(),
+                    audio_lane: c.is_audio_lane(),
+                    source: c.source.clone(),
+                    has_sound: matches!(c.kind, ClipKind::Media) && c.has_audio,
+                    src_in: c.src_in,
                 }
             })
             .collect();
@@ -1630,6 +1798,14 @@ impl ClipwrightApp {
         painter.rect_filled(ruler, 0.0, RULER_BG);
         painter.rect_filled(main_lane, 0.0, LANE_BG);
         painter.rect_filled(over_lane, 0.0, LANE_BG);
+        painter.rect_filled(audio_lane, 0.0, LANE_BG);
+        painter.text(
+            Pos2::new(audio_lane.left() + 4.0, audio_lane.top() + 2.0),
+            Align2::LEFT_TOP,
+            "AUDIO",
+            FontId::proportional(9.0),
+            TEXT_DIM,
+        );
         painter.text(
             Pos2::new(main_lane.left() + 4.0, main_lane.top() + 2.0),
             Align2::LEFT_TOP,
@@ -1688,12 +1864,25 @@ impl ClipwrightApp {
                 r = r.translate(Vec2::new(drag_dx, 0.0));
             }
             let base = match &it.kind {
+                ClipKind::Media if it.audio_lane => SOUND_COLOR,
                 ClipKind::Media if it.overlay => OVERLAY_COLOR,
                 ClipKind::Media => CLIP_COLORS[it.index % CLIP_COLORS.len()],
                 ClipKind::Title { .. } => TITLE_COLOR,
                 ClipKind::Solid { .. } => Color32::from_rgb(90, 90, 96),
             };
             painter.rect_filled(r, 3.0, base);
+            if it.has_sound {
+                if let Some(peaks) = self.peaks.get(&it.source) {
+                    draw_waveform(
+                        painter,
+                        r.shrink2(Vec2::new(0.0, 4.0)),
+                        peaks,
+                        it.src_in * PEAKS_PER_SECOND,
+                        PEAKS_PER_SECOND / zoom as f64,
+                        SOUND_WAVE,
+                    );
+                }
+            }
             painter.rect_filled(
                 Rect::from_min_size(r.min, Vec2::new(r.width(), 20.0)),
                 egui::CornerRadius {
@@ -1749,7 +1938,8 @@ impl ClipwrightApp {
         let _ = total;
 
         let hit = |p: Pos2| items.iter().rev().find(|it| it.rect.contains(p));
-        let lanes_contain = |p: Pos2| main_lane.contains(p) || over_lane.contains(p);
+        let lanes_contain =
+            |p: Pos2| main_lane.contains(p) || over_lane.contains(p) || audio_lane.contains(p);
 
         if response.drag_started() {
             if let Some(p) = press {
@@ -1922,6 +2112,7 @@ impl eframe::App for ClipwrightApp {
         let ctx = ui.ctx().clone();
         self.handle_input(&ctx);
         self.tick_playback(&ctx);
+        self.tick_audio(&ctx);
         self.poll_export(&ctx);
         self.clamp_state();
 
@@ -1940,6 +2131,40 @@ impl eframe::App for ClipwrightApp {
             .resizable(true)
             .show(ui, |ui| self.inspector(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(&ctx, ui));
+    }
+}
+
+/// Draws a waveform inside `rect`. Column `x` shows the peaks starting at
+/// `first + (x - rect.left()) * peaks_per_px`.
+fn draw_waveform(
+    painter: &egui::Painter,
+    rect: Rect,
+    peaks: &[f32],
+    first: f64,
+    peaks_per_px: f64,
+    color: Color32,
+) {
+    if peaks.is_empty() || rect.width() < 1.0 {
+        return;
+    }
+    let mid = rect.center().y;
+    let half = (rect.height() / 2.0 - 2.0).max(1.0);
+    let mut x = rect.left();
+    while x < rect.right() {
+        let from = first + (x - rect.left()) as f64 * peaks_per_px;
+        if from >= peaks.len() as f64 {
+            break;
+        }
+        let lo = from.max(0.0) as usize;
+        let hi = ((first + (x + 1.0 - rect.left()) as f64 * peaks_per_px) as usize)
+            .clamp(lo + 1, peaks.len());
+        let loud = peaks[lo..hi].iter().copied().fold(0.0_f32, f32::max);
+        let h = (loud * half).max(0.5);
+        painter.line_segment(
+            [Pos2::new(x, mid - h), Pos2::new(x, mid + h)],
+            Stroke::new(1.0, color),
+        );
+        x += 1.0;
     }
 }
 

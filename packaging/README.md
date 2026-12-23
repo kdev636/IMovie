@@ -8,7 +8,7 @@ dependencies from the binary it builds.
 ```sh
 sudo apt install build-essential pkg-config dpkg-dev git \
   libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libavfilter-dev \
-  ffmpeg libxkbcommon-x11-0 libgl1 libegl1
+  libasound2-dev ffmpeg libxkbcommon-x11-0 libgl1 libegl1
 curl https://sh.rustup.rs -sSf | sh -s -- -y && . "$HOME/.cargo/env"
 
 git clone https://github.com/kdev636/IMovie

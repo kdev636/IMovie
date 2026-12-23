@@ -90,3 +90,19 @@ Not yet chosen. Add a LICENSE file before distributing a release.
 See `docs/PLAN.md` section 10 for what is implemented, what is tested, and what
 is still missing. Highlights: overlay tracks, titles, colour cards, transitions,
 keyframed effects, a CPU preview, and FFmpeg export with loudness normalisation.
+
+## Audio
+
+- **Audio lane:** a lane under the video for music, voice-over and other sound
+  files (mp3, wav, m4a, aac, ogg, flac, opus). Add a file with the **+ audio at
+  playhead** button or click a sound card. The file is placed at the playhead and
+  can be moved, trimmed by its start, and given gain and fades in the Inspector.
+- **Video sound:** each video clip's own sound shows as a waveform on its clip.
+- **Preview:** the sound you hear is the same mix the export uses. FFmpeg renders
+  it to a WAV file, which plays from the playhead. After an edit to sound, the
+  next Play renders the mix again, so playback starts a moment later.
+- **Export:** the audio lane is mixed into the MP4. It ends with the main track,
+  like overlays do.
+
+Limits: no per-clip volume meters, no automatic ducking under voice-over, and
+sound is not previewed live while you scrub.
