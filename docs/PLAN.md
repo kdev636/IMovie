@@ -226,3 +226,41 @@ Phase 2.
 3. Add the effect registry with three effects (exposure, blur, cross dissolve)
    end to end, GPU and FFmpeg, with the golden-image test harness.
 4. Build the dockable workspace shell and command palette.
+
+## 10. Implementation status (this branch)
+
+Done and tested:
+
+- **Model:** main track plus overlay tracks, clip kinds (media, title, colour card),
+  effects with registry defaults and clamped ranges, keyframed parameters
+  (linear, hold at ends), transitions, clip gain, fades. Project format v2, with v1
+  files loading through serde defaults (covered by a test).
+- **Undo:** snapshot history capped at 300 steps. Slider drags record one step.
+  This replaces the operation log in the plan; it gives the same user-visible
+  behaviour with simpler code.
+- **Export (FFmpeg):** one filtergraph. Transitions use xfade and acrossfade.
+  Overlays use setpts offsets with overlay, and chroma key uses chromakey.
+  Titles use drawtext with DejaVu when present. Effects: colour (eq with
+  keyframed expressions), hue, blur, sharpen, grain, vignette, rotate, mirror,
+  zoom, chroma, opacity. Audio: gain with keyframed volume, fades, EQ, compressor,
+  and EBU R128 loudness normalisation. Verified by ffprobe on a 9 s render with
+  a crossfade, a title, a keyed overlay, and effects.
+- **Preview (CPU):** colour, blur, vignette, grain, mirror, zoom, rotate, chroma
+  and opacity. Overlays are composited. Blur and colour are checked against
+  FFmpeg. Measured mean error is 8.5/255 for colour and 11.5/255 for blur, and the
+  tests allow 10 and 14. The gap comes from FFmpeg's YUV-space saturation and
+  from the box-blur approximation.
+- **GUI:** media bin cards with thumbnails, "+ overlay at playhead", an overlay
+  lane under the main track, an inspector with transition, start, gain, fades,
+  effect stack (enable, remove, sliders, keyframes), title and colour cards, and a
+  loudness toggle.
+
+Not done:
+
+- GPU (wgpu) preview. Preview is CPU only, so it is slower at high resolution.
+- Scopes, dockable panels, command palette, and proxies or hardware decode.
+- Titles are drawn by egui in the viewer. Export uses drawtext, so fonts and
+  placement can differ slightly.
+- Shape masks, point tracking, nested sequences, speed ramps, LUT import,
+  auto-ducking, and transitions in the preview.
+- Packaging (Flatpak, AppImage, .deb) and a chosen licence.

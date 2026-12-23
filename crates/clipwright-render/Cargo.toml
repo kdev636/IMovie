@@ -1,0 +1,9 @@
+[package]
+name = "clipwright-render"
+description = "CPU effect rendering for the Clipwright preview, with parity checks against FFmpeg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clipwright-core = { path = "../clipwright-core" }

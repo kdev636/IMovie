@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/clipwright-core",
     "crates/clipwright-media",
+    "crates/clipwright-render",
     "crates/clipwright-app",
 ]
 

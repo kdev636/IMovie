@@ -84,3 +84,9 @@ tool and skip themselves when it is not installed.
 ## License
 
 Not yet chosen. Add a LICENSE file before distributing a release.
+
+## Status
+
+See `docs/PLAN.md` section 10 for what is implemented, what is tested, and what
+is still missing. Highlights: overlay tracks, titles, colour cards, transitions,
+keyframed effects, a CPU preview, and FFmpeg export with loudness normalisation.

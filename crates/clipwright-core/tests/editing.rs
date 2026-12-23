@@ -116,7 +116,7 @@ fn export_plan_trims_scales_and_substitutes_silence() {
         graph.contains("anullsrc=r=48000:cl=stereo"),
         "clip without audio gets silence"
     );
-    assert!(graph.contains("[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]"));
+    assert!(graph.contains("[rv0][ra0][rv1][ra1]concat=n=2:v=1:a=1[mainv][maina]"));
     // Paths stay as separate arguments, never inside a shell string.
     assert!(joined
         .windows(2)
@@ -146,4 +146,133 @@ fn untracked_drag_commits_as_one_undo_step() {
     assert!(e.can_undo());
     e.undo().unwrap();
     assert_eq!(e.timeline(), &before);
+}
+
+use clipwright_core::effects::{Effect, Keyframe, Param, Transition};
+use clipwright_core::timeline::ClipKind;
+
+#[test]
+fn keyframes_interpolate_and_hold_at_the_ends() {
+    let mut p = Param::constant(0.0);
+    p.set_key(1.0, 0.0);
+    p.set_key(3.0, 1.0);
+    assert_eq!(p.at(0.0), 0.0);
+    assert!((p.at(2.0) - 0.5).abs() < 1e-9);
+    assert_eq!(p.at(10.0), 1.0);
+    // Stored order does not matter.
+    p.keys.reverse();
+    assert!((p.at(2.0) - 0.5).abs() < 1e-9);
+    assert!(p.ffmpeg_expr("t").contains("lt(t,"));
+}
+
+#[test]
+fn effects_are_registered_and_clamped() {
+    let mut e = editor_with_two_clips();
+    let idx = e.add_effect(0, "color").unwrap();
+    e.set_param(0, idx, "contrast", 99.0).unwrap();
+    assert_eq!(e.timeline().clips[0].effects[idx].value("contrast"), 2.0);
+    assert_eq!(
+        e.add_effect(0, "nope"),
+        Err(EditError::UnknownEffect("nope".into()))
+    );
+    e.toggle_effect(0, idx).unwrap();
+    assert!(!e.timeline().clips[0].effects[idx].enabled);
+}
+
+#[test]
+fn transition_shortens_the_timeline_by_its_overlap() {
+    let mut e = editor_with_two_clips();
+    assert_eq!(
+        e.set_transition(
+            0,
+            Some(Transition {
+                kind: "fade".into(),
+                duration: 0.5
+            })
+        ),
+        Err(EditError::BadTransitionTarget)
+    );
+    assert!(e.set_transition(0, None).is_ok());
+    e.set_transition(
+        1,
+        Some(Transition {
+            kind: "fade".into(),
+            duration: 1.0,
+        }),
+    )
+    .unwrap();
+    assert!((e.timeline().total_duration() - 13.0).abs() < 1e-9);
+    assert!((e.timeline().start_of(1) - 9.0).abs() < 1e-9);
+    assert_eq!(
+        e.set_transition(
+            1,
+            Some(Transition {
+                kind: "fade".into(),
+                duration: 9.0
+            })
+        ),
+        Err(EditError::TransitionTooLong)
+    );
+    assert_eq!(
+        e.set_transition(
+            1,
+            Some(Transition {
+                kind: "spin".into(),
+                duration: 0.5
+            })
+        ),
+        Err(EditError::UnknownTransition("spin".into()))
+    );
+}
+
+#[test]
+fn overlay_tracks_place_clips_at_explicit_times() {
+    let mut e = editor_with_two_clips();
+    let idx = e.add_overlay(1, 2.5, PathBuf::from("logo.png"), 3.0, false);
+    assert_eq!(e.timeline().clips[idx].track, 1);
+    assert_eq!(e.timeline().start_of(idx), 2.5);
+    // Overlays do not change main-track timing, but can extend the timeline.
+    assert!((e.timeline().total_duration() - 14.0).abs() < 1e-9);
+    e.add_title("Hello: 100%", 2.0);
+    assert!(matches!(e.timeline().clips[3].kind, ClipKind::Title { .. }));
+}
+
+#[test]
+fn project_v1_files_load_with_defaults() {
+    let v1 = r#"{"format_version":1,"name":"Old","width":1280,"height":720,"fps":30,
+        "timeline":{"clips":[{"id":1,"source":"a.mp4","src_in":0.0,"src_out":5.0,"has_audio":true}],"next_id":2}}"#;
+    let dir = std::env::temp_dir().join(format!("clipwright-v1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.clipwright.json");
+    std::fs::write(&path, v1).unwrap();
+    let project = Project::load(&path).unwrap();
+    let clip = &project.timeline.clips[0];
+    assert_eq!(clip.track, 0);
+    assert!(clip.effects.is_empty());
+    assert!(clip.transition_in.is_none());
+    project.save(&path).unwrap();
+    assert_eq!(Project::load(&path).unwrap().format_version, 2);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn undo_history_is_capped() {
+    let mut e = editor_with_two_clips();
+    for _ in 0..(clipwright_core::edit::UNDO_LIMIT + 50) {
+        e.set_fades(0, 0.1, 0.1).unwrap();
+    }
+    let mut undone = 0;
+    while e.undo().is_ok() {
+        undone += 1;
+    }
+    assert_eq!(undone, clipwright_core::edit::UNDO_LIMIT);
+}
+
+#[test]
+fn keyframe_struct_is_serialisable() {
+    let k = Keyframe { t: 1.0, v: 2.0 };
+    let json = serde_json::to_string(&k).unwrap();
+    let back: Keyframe = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, k);
+    let _ = Effect::new("blur").unwrap();
 }

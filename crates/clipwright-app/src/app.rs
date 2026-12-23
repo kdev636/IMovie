@@ -1,12 +1,18 @@
-//! The Clipwright window: media bin, preview, timeline and export.
+//! The Clipwright window: media bin, viewer, inspector, timeline and export.
 
-use clipwright_core::{plan_export, Editor, Project, Timeline, MIN_CLIP_SECONDS};
+use clipwright_core::effects::{self, Effect, Param, Stage, Transition, REGISTRY, TRANSITIONS};
+use clipwright_core::{
+    ffmpeg_args, ClipKind, Editor, ExportSettings, Project, Timeline, MIN_CLIP_SECONDS,
+};
 use clipwright_media::{probe, FrameDecoder, MediaInfo};
+use clipwright_render::{composite_over, render_clip, Frame};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense, Stroke,
     Vec2,
 };
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -23,6 +29,7 @@ const TEXT_DIM: Color32 = Color32::from_rgb(154, 144, 160);
 const ACCENT: Color32 = Color32::from_rgb(255, 122, 89);
 const PLAYHEAD: Color32 = Color32::from_rgb(127, 232, 208);
 const MISSING: Color32 = Color32::from_rgb(232, 84, 96);
+const LANE_BG: Color32 = Color32::from_rgb(24, 21, 30);
 const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(104, 62, 118),
     Color32::from_rgb(62, 92, 128),
@@ -31,6 +38,8 @@ const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(120, 100, 52),
     Color32::from_rgb(82, 68, 130),
 ];
+const OVERLAY_COLOR: Color32 = Color32::from_rgb(150, 84, 140);
+const TITLE_COLOR: Color32 = Color32::from_rgb(190, 110, 60);
 const THUMB_W: u32 = 188;
 const THUMB_H: u32 = 106;
 
@@ -43,8 +52,9 @@ const PREVIEW_MAX: (f64, f64) = (960.0, 540.0);
 
 const RESOLUTIONS: [(&str, u32, u32); 2] = [("720p", 1280, 720), ("1080p", 1920, 1080)];
 const FRAME_RATES: [u32; 4] = [24, 25, 30, 60];
+const LOUDNESS_TARGET: f64 = -16.0;
 
-/// Sets the look used across the app: dark panels with a teal accent.
+/// Sets the look used across the app.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = PANEL_BG;
@@ -55,7 +65,6 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-/// A user action, produced from keyboard shortcuts or buttons and applied in one place.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Cmd {
     Undo,
@@ -75,9 +84,15 @@ enum Cmd {
 enum Gesture {
     Idle,
     Scrub,
-    Move {
+    MoveMain {
         from: usize,
         press_x: f32,
+    },
+    MoveOverlay {
+        index: usize,
+        press_x: f32,
+        orig_start: f64,
+        before: Timeline,
     },
     Trim {
         index: usize,
@@ -101,12 +116,15 @@ struct ExportJob {
     rx: Receiver<Result<PathBuf, String>>,
 }
 
-/// Clip data copied out of the timeline so drawing does not hold a borrow of the editor.
-struct ClipView {
-    start: f64,
-    duration: f64,
+/// One clip laid out on the timeline, with its rectangle for hit testing and drawing.
+struct Item {
+    index: usize,
+    rect: Rect,
+    overlay: bool,
     label: String,
+    duration: f64,
     missing: bool,
+    kind: ClipKind,
 }
 
 pub struct ClipwrightApp {
@@ -121,10 +139,14 @@ pub struct ClipwrightApp {
     last_tick: Option<Instant>,
     zoom: f32,
     gesture: Gesture,
+    slider_before: Option<Timeline>,
     decoders: HashMap<PathBuf, FrameDecoder>,
     preview: Option<egui::TextureHandle>,
-    preview_key: Option<(PathBuf, i64, u32, u32)>,
+    preview_key: Option<u64>,
+    preview_title: Option<String>,
     export: Option<ExportJob>,
+    title_text: String,
+    loudness_on: bool,
     status: String,
 }
 
@@ -142,23 +164,27 @@ impl ClipwrightApp {
             last_tick: None,
             zoom: 60.0,
             gesture: Gesture::Idle,
+            slider_before: None,
             decoders: HashMap::new(),
             preview: None,
             preview_key: None,
+            preview_title: None,
             export: None,
-            status: "Import video files, or drop them here. Click a file in the bin to add it to the timeline."
+            title_text: "Title".into(),
+            loudness_on: false,
+            status: "Import video, or drop it here. Click a card to add it to the main track, or use + overlay."
                 .into(),
         }
     }
 
-    /// Imports the given files and appends each one to the timeline.
+    /// Imports the given files and appends each one to the main track.
     pub fn open_on_start(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         self.import_paths(paths);
         for index in 0..self.bin.len() {
-            self.add_bin_item_to_timeline(index);
+            self.add_bin_item_to_main(index);
         }
     }
 
@@ -180,6 +206,24 @@ impl ClipwrightApp {
         }
     }
 
+    // ----- slider history ----------------------------------------------------
+
+    /// Call when a slider starts changing a value. Keeps the snapshot from before the change.
+    fn begin_slider(&mut self) {
+        if self.slider_before.is_none() {
+            self.slider_before = Some(self.editor.timeline().clone());
+        }
+    }
+
+    /// Call after a slider. Records one undo step when the change is finished.
+    fn finish_slider(&mut self, response: &egui::Response) {
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+            if let Some(before) = self.slider_before.take() {
+                self.editor.commit_history(before);
+            }
+        }
+    }
+
     // ----- media -------------------------------------------------------------
 
     fn import_paths(&mut self, paths: Vec<PathBuf>) {
@@ -197,14 +241,11 @@ impl ClipwrightApp {
                     });
                     added += 1;
                 }
-                Ok(_) => rejected.push(file_name(&path)),
-                Err(_) => rejected.push(file_name(&path)),
+                _ => rejected.push(file_name(&path)),
             }
         }
         let message = match (added, rejected.is_empty()) {
-            (n, true) => {
-                format!("Imported {n} file(s). Click one in the bin to add it to the timeline.")
-            }
+            (n, true) => format!("Imported {n} file(s). Click a card to add it to the main track."),
             (0, false) => format!(
                 "Could not import: {}. Files need a video stream.",
                 rejected.join(", ")
@@ -232,7 +273,7 @@ impl ClipwrightApp {
         }
     }
 
-    fn add_bin_item_to_timeline(&mut self, bin_index: usize) {
+    fn add_bin_item_to_main(&mut self, bin_index: usize) {
         let Some(item) = self.bin.get(bin_index) else {
             return;
         };
@@ -241,7 +282,50 @@ impl ClipwrightApp {
         let name = file_name(&path);
         let index = self.editor.append_source(path, duration, has_audio);
         self.selected = Some(index);
-        self.set_status(format!("Added {name} to the timeline."));
+        self.set_status(format!("Added {name} to the main track."));
+    }
+
+    fn add_bin_item_as_overlay(&mut self, bin_index: usize) {
+        let Some(item) = self.bin.get(bin_index) else {
+            return;
+        };
+        let (path, duration, has_audio) =
+            (item.path.clone(), item.info.duration, item.info.has_audio);
+        let name = file_name(&path);
+        let start = self.playhead;
+        let index = self.editor.add_overlay(1, start, path, duration, has_audio);
+        self.selected = Some(index);
+        self.set_status(format!(
+            "Placed {name} on the overlay track at the playhead."
+        ));
+    }
+
+    /// Decodes one thumbnail per bin item, once.
+    fn ensure_thumbnails(&mut self, ctx: &egui::Context) {
+        for i in 0..self.bin.len() {
+            if self.bin[i].thumb.is_some() || self.bin[i].thumb_tried {
+                continue;
+            }
+            self.bin[i].thumb_tried = true;
+            let path = self.bin[i].path.clone();
+            let at = self.bin[i].info.duration * 0.25;
+            if !self.decoders.contains_key(&path) {
+                if let Ok(decoder) = FrameDecoder::open(&path) {
+                    self.decoders.insert(path.clone(), decoder);
+                }
+            }
+            let Some(decoder) = self.decoders.get_mut(&path) else {
+                continue;
+            };
+            if let Ok(rgba) = decoder.frame_at(at, THUMB_W, THUMB_H) {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [THUMB_W as usize, THUMB_H as usize],
+                    &rgba,
+                );
+                self.bin[i].thumb =
+                    Some(ctx.load_texture(format!("bin-{i}"), image, egui::TextureOptions::LINEAR));
+            }
+        }
     }
 
     fn ensure_duration(&mut self, path: &Path) -> f64 {
@@ -304,6 +388,7 @@ impl ClipwrightApp {
                     .timeline
                     .clips
                     .iter()
+                    .filter(|c| matches!(c.kind, ClipKind::Media))
                     .map(|c| c.source.clone())
                     .collect();
                 for source in &sources {
@@ -339,8 +424,8 @@ impl ClipwrightApp {
         if self.export.is_some() {
             return;
         }
-        if self.editor.timeline().clips.is_empty() {
-            self.set_status("Nothing to export yet. Add a clip to the timeline first.");
+        if self.editor.timeline().main_indices().is_empty() {
+            self.set_status("Nothing to export yet. Add a clip to the main track first.");
             return;
         }
         let Some(output) = rfd::FileDialog::new()
@@ -351,9 +436,16 @@ impl ClipwrightApp {
         else {
             return;
         };
-        let mut project = self.project.clone();
-        project.timeline = self.editor.timeline().clone();
-        let args = match plan_export(&project, output.clone()) {
+        let timeline = self.editor.timeline().clone();
+        let settings = ExportSettings {
+            output: output.clone(),
+            width: self.project.width,
+            height: self.project.height,
+            fps: self.project.fps,
+            crf: 20,
+            loudness: self.loudness_on.then_some(LOUDNESS_TARGET),
+        };
+        let args = match ffmpeg_args(&timeline, &settings) {
             Ok(args) => args,
             Err(e) => {
                 self.set_status(format!("Cannot export: {e}"));
@@ -400,7 +492,7 @@ impl ClipwrightApp {
         }
     }
 
-    // ----- playback and preview ---------------------------------------------
+    // ----- playback and viewer ----------------------------------------------
 
     fn tick_playback(&mut self, ctx: &egui::Context) {
         if !self.playing {
@@ -428,57 +520,126 @@ impl ClipwrightApp {
         (even(w * scale), even(h * scale))
     }
 
-    /// Decodes the frame under the playhead into the preview texture, skipping work when the frame is unchanged.
+    fn decode_frame(&mut self, path: &Path, src_t: f64, w: u32, h: u32) -> Option<Vec<u8>> {
+        if !self.decoders.contains_key(path) {
+            match FrameDecoder::open(path) {
+                Ok(decoder) => {
+                    self.decoders.insert(path.to_path_buf(), decoder);
+                }
+                Err(e) => {
+                    let name = file_name(path);
+                    self.set_status(format!("Cannot preview {name}: {e}"));
+                    return None;
+                }
+            }
+        }
+        let decoder = self.decoders.get_mut(path)?;
+        match decoder.frame_at(src_t, w, h) {
+            Ok(rgba) => Some(rgba),
+            Err(e) => {
+                let name = file_name(path);
+                self.set_status(format!("Could not decode a frame from {name}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Draws the frame under the playhead: the main-track clip with its effects, then overlays on top.
     fn refresh_preview(&mut self, ctx: &egui::Context) {
-        let Some((index, src_t)) = self.editor.timeline().locate(self.playhead) else {
+        let (w, h) = self.preview_size();
+        let t = self.playhead;
+        let tl = self.editor.timeline().clone();
+        let starts = tl.starts();
+        let fps = self.project.fps.max(1) as f64;
+        let base = tl.locate(t);
+        let overlays: Vec<usize> = {
+            let mut v: Vec<usize> = (0..tl.clips.len())
+                .filter(|&i| {
+                    let c = &tl.clips[i];
+                    c.track > 0 && t >= starts[i] && t < starts[i] + c.duration()
+                })
+                .collect();
+            v.sort_by_key(|&i| (tl.clips[i].track, i));
+            v
+        };
+
+        // Title text is drawn live over the canvas, so it is not part of the cached texture.
+        self.preview_title = base.and_then(|(i, _)| match &tl.clips[i].kind {
+            ClipKind::Title { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+
+        let mut hasher = DefaultHasher::new();
+        (w, h).hash(&mut hasher);
+        if let Some((i, _)) = base {
+            tl.clips[i].id.hash(&mut hasher);
+            format!("{:?}{:?}", tl.clips[i].effects, tl.clips[i].kind).hash(&mut hasher);
+            (((t - starts[i]).max(0.0)) * fps)
+                .round()
+                .to_bits()
+                .hash(&mut hasher);
+        }
+        for &i in &overlays {
+            tl.clips[i].id.hash(&mut hasher);
+            format!("{:?}", tl.clips[i].effects).hash(&mut hasher);
+            (((t - starts[i]) * fps).round() as i64).hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if base.is_none() && overlays.is_empty() {
             self.preview = None;
             self.preview_key = None;
             return;
-        };
-        let path = self.editor.timeline().clips[index].source.clone();
-        let fps = self.project.fps.max(1) as f64;
-        let (dw, dh) = self.preview_size();
-        let key = (path.clone(), (src_t * fps).round() as i64, dw, dh);
-        if self.preview_key.as_ref() == Some(&key) {
+        }
+        if self.preview_key == Some(key) {
             return;
         }
 
-        if !self.decoders.contains_key(&path) {
-            match FrameDecoder::open(&path) {
-                Ok(decoder) => {
-                    self.decoders.insert(path.clone(), decoder);
-                }
-                Err(e) => {
-                    self.set_status(format!("Cannot preview {}: {e}", file_name(&path)));
-                    self.preview_key = None;
-                    return;
-                }
-            }
-        }
-        let Some(decoder) = self.decoders.get_mut(&path) else {
-            return;
-        };
-        match decoder.frame_at(src_t, dw, dh) {
-            Ok(rgba) => {
-                let image =
-                    egui::ColorImage::from_rgba_unmultiplied([dw as usize, dh as usize], &rgba);
-                match &mut self.preview {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.preview =
-                            Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR));
+        let mut canvas = Frame::new(w as usize, h as usize);
+        if let Some((i, src_t)) = base {
+            let clip = tl.clips[i].clone();
+            let local = (t - starts[i]).max(0.0);
+            if let ClipKind::Media = clip.kind {
+                if let Some(rgba) = self.decode_frame(&clip.source.clone(), src_t, w, h) {
+                    if let Some(mut frame) = Frame::from_rgba(w as usize, h as usize, rgba) {
+                        let base_effects: Vec<Effect> = clip
+                            .effects
+                            .iter()
+                            .filter(|e| {
+                                effects::spec(&e.id)
+                                    .map(|s| s.stage != Stage::Overlay)
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect();
+                        render_clip(&mut frame, &base_effects, local);
+                        canvas = frame;
                     }
                 }
-                self.preview_key = Some(key);
-            }
-            Err(e) => {
-                self.set_status(format!(
-                    "Could not decode a frame from {}: {e}",
-                    file_name(&path)
-                ));
-                self.preview_key = None;
             }
         }
+        for &i in &overlays {
+            let clip = tl.clips[i].clone();
+            let local = t - starts[i];
+            if let ClipKind::Media = clip.kind {
+                let src_t = clip.src_in + local;
+                if let Some(rgba) = self.decode_frame(&clip.source.clone(), src_t, w, h) {
+                    if let Some(mut frame) = Frame::from_rgba(w as usize, h as usize, rgba) {
+                        render_clip(&mut frame, &clip.effects, local);
+                        composite_over(&mut canvas, &frame);
+                    }
+                }
+            }
+        }
+
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &canvas.rgba);
+        match &mut self.preview {
+            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.preview = Some(ctx.load_texture("viewer", image, egui::TextureOptions::LINEAR))
+            }
+        }
+        self.preview_key = Some(key);
     }
 
     // ----- commands ----------------------------------------------------------
@@ -497,7 +658,7 @@ impl ClipwrightApp {
             Cmd::Split => match self.editor.split_at(self.playhead) {
                 Ok(index) => {
                     self.selected = Some(index);
-                    self.set_status("Split the clip at the playhead.");
+                    self.set_status("Split the main-track clip at the playhead.");
                 }
                 Err(e) => self.set_status(format!("Cannot split: {e}")),
             },
@@ -523,12 +684,7 @@ impl ClipwrightApp {
             }
             Cmd::Step(frames) => {
                 self.playing = false;
-                let step = if frames.abs() > 1 {
-                    frames as f64 / fps
-                } else {
-                    frames as f64 / fps
-                };
-                self.playhead += step;
+                self.playhead += frames as f64 / fps;
             }
             Cmd::Start => {
                 self.playing = false;
@@ -541,15 +697,19 @@ impl ClipwrightApp {
         self.clamp_state();
     }
 
-    /// Trims the selected clip's start or end to the playhead, when the playhead is inside it.
+    /// Trims the selected main-track clip's start or end to the playhead.
     fn trim_selected(&mut self, from_start: bool) {
         let Some(index) = self.selected else {
             self.set_status("Select a clip first, then move the playhead inside it.");
             return;
         };
-        let timeline = self.editor.timeline();
-        let clip = timeline.clips[index].clone();
-        let clip_start = timeline.start_of(index);
+        let tl = self.editor.timeline();
+        let clip = tl.clips[index].clone();
+        if clip.track != 0 {
+            self.set_status("Trim overlay clips from the inspector's Start slider.");
+            return;
+        }
+        let clip_start = tl.start_of(index);
         let local = self.playhead - clip_start;
         if local <= 0.0 || local >= clip.duration() {
             self.set_status("Move the playhead inside the selected clip to trim it there.");
@@ -576,21 +736,20 @@ impl ClipwrightApp {
         }
     }
 
-    /// Reads keyboard shortcuts and returns the commands they request.
     fn read_shortcuts(&mut self, ctx: &egui::Context) -> Vec<Cmd> {
         let typing = ctx.egui_wants_keyboard_input();
         let mut cmds = Vec::new();
         ctx.input_mut(|i| {
-            let shortcut = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
-            if i.consume_shortcut(&shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+            let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
+            if i.consume_shortcut(&sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
                 cmds.push(Cmd::Redo);
-            } else if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Z)) {
+            } else if i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Z)) {
                 cmds.push(Cmd::Undo);
             }
-            if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::Y)) {
+            if i.consume_shortcut(&sc(Modifiers::COMMAND, Key::Y)) {
                 cmds.push(Cmd::Redo);
             }
-            if i.consume_shortcut(&shortcut(Modifiers::COMMAND, Key::S)) {
+            if i.consume_shortcut(&sc(Modifiers::COMMAND, Key::S)) {
                 cmds.push(Cmd::Save);
             }
             if typing {
@@ -616,12 +775,12 @@ impl ClipwrightApp {
             if i.consume_key(Modifiers::NONE, Key::CloseBracket) {
                 cmds.push(Cmd::TrimEnd);
             }
-            let step_secs = if i.modifiers.shift { 1 } else { 0 };
+            let big = i.modifiers.shift;
             if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-                cmds.push(Cmd::Step(if step_secs == 1 { 30 } else { 1 }));
+                cmds.push(Cmd::Step(if big { 30 } else { 1 }));
             }
             if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-                cmds.push(Cmd::Step(if step_secs == 1 { -30 } else { -1 }));
+                cmds.push(Cmd::Step(if big { -30 } else { -1 }));
             }
         });
         cmds
@@ -644,7 +803,7 @@ impl ClipwrightApp {
         }
     }
 
-    // ----- layout ------------------------------------------------------------
+    // ----- layout: toolbar, status, library ---------------------------------
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -668,13 +827,16 @@ impl ClipwrightApp {
             if ui.button("Import").clicked() {
                 self.import_dialog();
             }
-            let can_export = self.export.is_none() && !self.editor.timeline().clips.is_empty();
+            let can_export =
+                self.export.is_none() && !self.editor.timeline().main_indices().is_empty();
             if ui
                 .add_enabled(can_export, egui::Button::new("Export MP4"))
                 .clicked()
             {
                 self.start_export();
             }
+            ui.checkbox(&mut self.loudness_on, "Normalise to -16 LUFS")
+                .on_hover_text("EBU R128 loudness for the export");
             ui.separator();
             if ui
                 .add_enabled(self.editor.can_undo(), egui::Button::new("Undo"))
@@ -697,6 +859,10 @@ impl ClipwrightApp {
             if ui.button("Delete").on_hover_text("Delete").clicked() {
                 self.apply(Cmd::DeleteSelected);
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Project");
+            ui.add(egui::TextEdit::singleline(&mut self.project.name).desired_width(160.0));
             ui.separator();
             let (res_label, _, _) = RESOLUTIONS
                 .iter()
@@ -730,10 +896,23 @@ impl ClipwrightApp {
                         }
                     }
                 });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Project");
-            ui.add(egui::TextEdit::singleline(&mut self.project.name).desired_width(200.0));
+            ui.separator();
+            ui.add(egui::TextEdit::singleline(&mut self.title_text).desired_width(120.0));
+            if ui
+                .button("Add title")
+                .on_hover_text("Adds a title card to the end of the main track")
+                .clicked()
+            {
+                let text = self.title_text.clone();
+                let index = self.editor.add_title(&text, 3.0);
+                self.selected = Some(index);
+                self.set_status("Added a 3 s title card.");
+            }
+            if ui.button("Add colour card").clicked() {
+                let index = self.editor.add_solid("black", 3.0);
+                self.selected = Some(index);
+                self.set_status("Added a 3 s black card.");
+            }
         });
     }
 
@@ -744,34 +923,6 @@ impl ClipwrightApp {
             }
             ui.label(egui::RichText::new(&self.status).color(TEXT_DIM));
         });
-    }
-
-    /// Decodes one thumbnail per bin item, once, from a frame a quarter of the way in.
-    fn ensure_thumbnails(&mut self, ctx: &egui::Context) {
-        for i in 0..self.bin.len() {
-            if self.bin[i].thumb.is_some() || self.bin[i].thumb_tried {
-                continue;
-            }
-            self.bin[i].thumb_tried = true;
-            let path = self.bin[i].path.clone();
-            let at = self.bin[i].info.duration * 0.25;
-            if !self.decoders.contains_key(&path) {
-                if let Ok(decoder) = FrameDecoder::open(&path) {
-                    self.decoders.insert(path.clone(), decoder);
-                }
-            }
-            let Some(decoder) = self.decoders.get_mut(&path) else {
-                continue;
-            };
-            if let Ok(rgba) = decoder.frame_at(at, THUMB_W, THUMB_H) {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [THUMB_W as usize, THUMB_H as usize],
-                    &rgba,
-                );
-                self.bin[i].thumb =
-                    Some(ctx.load_texture(format!("bin-{i}"), image, egui::TextureOptions::LINEAR));
-            }
-        }
     }
 
     fn media_bin(&mut self, ui: &mut egui::Ui) {
@@ -785,7 +936,7 @@ impl ClipwrightApp {
                 .color(TEXT_DIM),
         );
         ui.label(
-            egui::RichText::new("Click a card to add it to the timeline")
+            egui::RichText::new("Click a card for the main track")
                 .small()
                 .color(TEXT_DIM),
         );
@@ -797,7 +948,8 @@ impl ClipwrightApp {
                     .color(TEXT_DIM),
             );
         }
-        let mut add: Option<usize> = None;
+        let mut main: Option<usize> = None;
+        let mut overlay: Option<usize> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, item) in self.bin.iter().enumerate() {
                 let (rect, response) =
@@ -825,14 +977,14 @@ impl ClipwrightApp {
                 }
                 let tx = thumb.right() + 10.0;
                 painter.text(
-                    Pos2::new(tx, rect.top() + 12.0),
+                    Pos2::new(tx, rect.top() + 10.0),
                     Align2::LEFT_TOP,
                     truncate(&file_name(&item.path), 22),
                     FontId::proportional(13.0),
                     TEXT,
                 );
                 painter.text(
-                    Pos2::new(tx, rect.top() + 34.0),
+                    Pos2::new(tx, rect.top() + 30.0),
                     Align2::LEFT_TOP,
                     format!(
                         "{}  ·  {}",
@@ -843,15 +995,262 @@ impl ClipwrightApp {
                     TEXT_DIM,
                 );
                 if response.clicked() {
-                    add = Some(i);
+                    main = Some(i);
                 }
+                ui.horizontal(|ui| {
+                    ui.add_space(100.0);
+                    if ui.small_button("+ overlay at playhead").clicked() {
+                        overlay = Some(i);
+                    }
+                });
                 ui.add_space(4.0);
             }
         });
-        if let Some(i) = add {
-            self.add_bin_item_to_timeline(i);
+        if let Some(i) = main {
+            self.add_bin_item_to_main(i);
+        }
+        if let Some(i) = overlay {
+            self.add_bin_item_as_overlay(i);
         }
     }
+
+    // ----- inspector ---------------------------------------------------------
+
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new("INSPECTOR")
+                .small()
+                .strong()
+                .color(TEXT_DIM),
+        );
+        ui.separator();
+        let count = self.editor.timeline().clips.len();
+        let Some(index) = self.selected.filter(|&i| i < count) else {
+            ui.label("Select a clip to adjust its effects, transition and sound.");
+            return;
+        };
+        let tl = self.editor.timeline().clone();
+        let clip = tl.clips[index].clone();
+        let starts = tl.starts();
+        let total = self.total().max(10.0);
+        let local = (self.playhead - starts[index]).max(0.0);
+
+        ui.label(egui::RichText::new(clip.label()).strong());
+        let lane = if clip.track == 0 {
+            "Main track".to_string()
+        } else {
+            format!("Overlay track {}", clip.track)
+        };
+        ui.label(
+            egui::RichText::new(format!("{lane}  ·  {}", fmt_clock(clip.duration())))
+                .color(TEXT_DIM),
+        );
+        ui.separator();
+
+        if clip.track > 0 {
+            let mut start = clip.start;
+            let resp = ui.add(egui::Slider::new(&mut start, 0.0..=total).text("Start (s)"));
+            if resp.changed() {
+                self.begin_slider();
+                self.editor
+                    .edit_untracked(|tl| tl.clips[index].start = start.max(0.0));
+            }
+            self.finish_slider(&resp);
+        }
+
+        let main = tl.main_indices();
+        if clip.track == 0 {
+            if let Some(pos) = main.iter().position(|&i| i == index) {
+                if pos > 0 {
+                    ui.label("Transition in");
+                    let current = clip.transition_in.clone();
+                    let shown = current
+                        .as_ref()
+                        .and_then(|t| {
+                            TRANSITIONS
+                                .iter()
+                                .find(|(k, _)| *k == t.kind)
+                                .map(|(_, n)| n.to_string())
+                        })
+                        .unwrap_or_else(|| "None".into());
+                    let mut change: Option<Option<Transition>> = None;
+                    egui::ComboBox::from_id_salt("transition")
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), "None").clicked() {
+                                change = Some(None);
+                            }
+                            for (kind, name) in TRANSITIONS {
+                                let selected =
+                                    current.as_ref().map(|t| t.kind == *kind).unwrap_or(false);
+                                if ui.selectable_label(selected, *name).clicked() {
+                                    let duration =
+                                        current.as_ref().map(|t| t.duration).unwrap_or(1.0);
+                                    change = Some(Some(Transition {
+                                        kind: kind.to_string(),
+                                        duration,
+                                    }));
+                                }
+                            }
+                        });
+                    if let Some(new) = change {
+                        if let Err(e) = self.editor.set_transition(index, new) {
+                            self.set_status(format!("Transition: {e}"));
+                        }
+                    }
+                    if let Some(t) = clip.transition_in.clone() {
+                        let prev = tl.clips[main[pos - 1]].duration();
+                        let max = (prev.min(clip.duration()) - 0.05).max(0.2);
+                        let mut d = t.duration.min(max);
+                        let resp =
+                            ui.add(egui::Slider::new(&mut d, 0.2..=max).text("Duration (s)"));
+                        if resp.changed() {
+                            self.begin_slider();
+                            self.editor.edit_untracked(|tl| {
+                                if let Some(tr) = tl.clips[index].transition_in.as_mut() {
+                                    tr.duration = d;
+                                }
+                            });
+                        }
+                        self.finish_slider(&resp);
+                    }
+                    ui.separator();
+                }
+            }
+        }
+
+        ui.label(egui::RichText::new("Sound").strong());
+        let mut gain = clip.volume.value;
+        let resp = ui.add(egui::Slider::new(&mut gain, -40.0..=12.0).text("Gain (dB)"));
+        if resp.changed() {
+            self.begin_slider();
+            self.editor
+                .edit_untracked(|tl| tl.clips[index].volume.value = gain);
+        }
+        self.finish_slider(&resp);
+        let mut fade_in = clip.fade_in;
+        let resp = ui.add(
+            egui::Slider::new(&mut fade_in, 0.0..=(clip.duration() / 2.0).max(0.0))
+                .text("Fade in (s)"),
+        );
+        if resp.changed() {
+            self.begin_slider();
+            self.editor
+                .edit_untracked(|tl| tl.clips[index].fade_in = fade_in);
+        }
+        self.finish_slider(&resp);
+        let mut fade_out = clip.fade_out;
+        let resp = ui.add(
+            egui::Slider::new(&mut fade_out, 0.0..=(clip.duration() / 2.0).max(0.0))
+                .text("Fade out (s)"),
+        );
+        if resp.changed() {
+            self.begin_slider();
+            self.editor
+                .edit_untracked(|tl| tl.clips[index].fade_out = fade_out);
+        }
+        self.finish_slider(&resp);
+        ui.separator();
+
+        ui.label(egui::RichText::new("Effects").strong());
+        let overlay = clip.track > 0;
+        let mut add: Option<&'static str> = None;
+        egui::ComboBox::from_id_salt("add-effect")
+            .selected_text("Add effect…")
+            .show_ui(ui, |ui| {
+                for spec in REGISTRY {
+                    if !overlay && spec.stage == Stage::Overlay {
+                        continue;
+                    }
+                    if ui.selectable_label(false, spec.name).clicked() {
+                        add = Some(spec.id);
+                    }
+                }
+            });
+        if let Some(id) = add {
+            match self.editor.add_effect(index, id) {
+                Ok(_) => self.set_status(format!(
+                    "Added {}.",
+                    effects::spec(id).map(|s| s.name).unwrap_or(id)
+                )),
+                Err(e) => self.set_status(e.to_string()),
+            }
+        }
+
+        let mut remove: Option<usize> = None;
+        let mut toggle: Option<usize> = None;
+        for (e_idx, effect) in clip.effects.iter().enumerate() {
+            let Some(spec) = effects::spec(&effect.id) else {
+                continue;
+            };
+            ui.push_id(e_idx, |ui| {
+                ui.horizontal(|ui| {
+                    let mut on = effect.enabled;
+                    if ui.checkbox(&mut on, spec.name).changed() {
+                        toggle = Some(e_idx);
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(e_idx);
+                    }
+                });
+                for p in spec.params {
+                    let param = effect.param(p.name);
+                    let mut v = param.at(local);
+                    let resp = ui.add(egui::Slider::new(&mut v, p.min..=p.max).text(p.label));
+                    if resp.changed() {
+                        self.begin_slider();
+                        self.editor.edit_untracked(|tl| {
+                            let slot = &mut tl.clips[index].effects[e_idx];
+                            let entry = slot
+                                .params
+                                .entry(p.name.to_string())
+                                .or_insert_with(|| Param::constant(v));
+                            if entry.keys.is_empty() {
+                                entry.value = effects::clamp_to_spec(&slot.id, p.name, v);
+                            } else {
+                                entry.set_key(local, effects::clamp_to_spec(&slot.id, p.name, v));
+                            }
+                        });
+                    }
+                    self.finish_slider(&resp);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("Key here")
+                            .on_hover_text("Set a keyframe at the playhead")
+                            .clicked()
+                        {
+                            let current = param.at(local);
+                            if let Err(e) =
+                                self.editor.set_key(index, e_idx, p.name, local, current)
+                            {
+                                self.set_status(e.to_string());
+                            }
+                        }
+                        if !param.keys.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{} keys", param.keys.len()))
+                                    .small()
+                                    .color(TEXT_DIM),
+                            );
+                            if ui.small_button("Clear keys").clicked() {
+                                let _ = self.editor.clear_keys(index, e_idx, p.name);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+            });
+        }
+        if let Some(e) = remove {
+            let _ = self.editor.remove_effect(index, e);
+        }
+        if let Some(e) = toggle {
+            let _ = self.editor.toggle_effect(index, e);
+        }
+    }
+
+    // ----- viewer and timeline ----------------------------------------------
 
     fn preview_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         self.refresh_preview(ctx);
@@ -878,7 +1277,7 @@ impl ClipwrightApp {
                     let message = if self.editor.timeline().clips.is_empty() {
                         "Empty timeline. Add a clip from the media bin."
                     } else {
-                        "No preview"
+                        "No picture at the playhead"
                     };
                     painter.text(
                         rect.center(),
@@ -889,11 +1288,20 @@ impl ClipwrightApp {
                     );
                 }
             }
+            if let Some(title) = &self.preview_title {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional((rect.height() * 0.12).max(14.0)),
+                    Color32::WHITE,
+                );
+            }
         });
 
         ui.horizontal(|ui| {
-            let playing_label = if self.playing { "Pause" } else { "Play" };
-            if ui.button(playing_label).on_hover_text("Space").clicked() {
+            let label = if self.playing { "Pause" } else { "Play" };
+            if ui.button(label).on_hover_text("Space").clicked() {
                 self.apply(Cmd::TogglePlay);
             }
             if ui.button("Start").on_hover_text("Home").clicked() {
@@ -932,51 +1340,25 @@ impl ClipwrightApp {
             ui.add(egui::Slider::new(&mut self.zoom, MIN_ZOOM..=MAX_ZOOM).show_value(false));
             ui.separator();
             let tl = self.editor.timeline();
-            ui.label(format!(
-                "{} clip(s), {}",
-                tl.clips.len(),
-                fmt_clock(tl.total_duration())
-            ));
+            ui.label(format!("{} clip(s), {}", tl.clips.len(), fmt_clock(tl.total_duration())));
             ui.separator();
             ui.label(
-                egui::RichText::new(
-                    "Drag a clip to reorder. Drag its edges to trim. S splits at the playhead.",
-                )
-                .small()
-                .color(TEXT_DIM),
+                egui::RichText::new("Drag main clips to reorder, overlays to move them. Drag selected edges to trim.")
+                    .small()
+                    .color(TEXT_DIM),
             );
         });
         ui.add_space(4.0);
-
         let content_w = self.total() as f32 * self.zoom + 2.0 * PAD + 240.0;
         egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = content_w.max(ui.available_width());
-                let height = ui.available_height().max(140.0);
+                let height = ui.available_height().max(180.0);
                 let (response, painter) =
                     ui.allocate_painter(Vec2::new(width, height), Sense::click_and_drag());
                 self.draw_timeline(ui.ctx(), &response, &painter);
             });
-    }
-
-    fn clip_views(&self) -> Vec<ClipView> {
-        let mut start = 0.0;
-        self.editor
-            .timeline()
-            .clips
-            .iter()
-            .map(|c| {
-                let view = ClipView {
-                    start,
-                    duration: c.duration(),
-                    label: file_name(&c.source),
-                    missing: !c.source.exists(),
-                };
-                start += c.duration();
-                view
-            })
-            .collect()
     }
 
     fn draw_timeline(
@@ -991,14 +1373,64 @@ impl ClipwrightApp {
         let x_of = |t: f64| x0 + t as f32 * zoom;
         let t_of = |x: f32| (((x - x0) / zoom).max(0.0)) as f64;
         let ruler = Rect::from_min_size(rect.min, Vec2::new(rect.width(), RULER_H));
-        let tracks = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + RULER_H), rect.max);
+        let body_top = rect.top() + RULER_H + 6.0;
+        let body_h = rect.height() - RULER_H - 12.0;
+        let main_h = body_h * 0.56;
+        let main_lane = Rect::from_min_max(
+            Pos2::new(rect.left(), body_top),
+            Pos2::new(rect.right(), body_top + main_h),
+        );
+        let over_lane = Rect::from_min_max(
+            Pos2::new(rect.left(), body_top + main_h + 6.0),
+            Pos2::new(rect.right(), rect.bottom() - 6.0),
+        );
         let total = self.total();
-        let views = self.clip_views();
+        let tl = self.editor.timeline().clone();
+        let starts = tl.starts();
+
+        let items: Vec<Item> = tl
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let overlay = c.track > 0;
+                let lane = if overlay { over_lane } else { main_lane };
+                let xa = x_of(starts[i]);
+                let xb = x_of(starts[i] + c.duration());
+                Item {
+                    index: i,
+                    rect: Rect::from_min_max(
+                        Pos2::new(xa + 1.0, lane.top()),
+                        Pos2::new(xb - 1.0, lane.bottom()),
+                    ),
+                    overlay,
+                    label: c.label(),
+                    duration: c.duration(),
+                    missing: matches!(c.kind, ClipKind::Media) && !c.source.exists(),
+                    kind: c.kind.clone(),
+                }
+            })
+            .collect();
 
         painter.rect_filled(rect, 0.0, CANVAS_BG);
         painter.rect_filled(ruler, 0.0, RULER_BG);
+        painter.rect_filled(main_lane, 0.0, LANE_BG);
+        painter.rect_filled(over_lane, 0.0, LANE_BG);
+        painter.text(
+            Pos2::new(main_lane.left() + 4.0, main_lane.top() + 2.0),
+            Align2::LEFT_TOP,
+            "MAIN",
+            FontId::proportional(9.0),
+            TEXT_DIM,
+        );
+        painter.text(
+            Pos2::new(over_lane.left() + 4.0, over_lane.top() + 2.0),
+            Align2::LEFT_TOP,
+            "OVERLAY",
+            FontId::proportional(9.0),
+            TEXT_DIM,
+        );
 
-        // Ruler ticks.
         let step = tick_step(zoom);
         let mut t = 0.0;
         while x_of(t) < rect.right() {
@@ -1020,85 +1452,79 @@ impl ClipwrightApp {
             t += step;
         }
 
-        // Clip rectangles.
-        let spans: Vec<(usize, f32, f32)> = views
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, x_of(v.start), x_of(v.start + v.duration)))
-            .collect();
         let press = ctx.input(|i| i.pointer.press_origin());
         let latest = ctx.input(|i| i.pointer.latest_pos());
-        let moving_from = match self.gesture {
-            Gesture::Move { from, .. } => Some(from),
+        let moving = match self.gesture {
+            Gesture::MoveMain { from, .. } => Some(from),
             _ => None,
         };
-        let move_dx = match (&self.gesture, latest) {
-            (Gesture::Move { press_x, .. }, Some(p)) => p.x - press_x,
+        let moving_overlay = match self.gesture {
+            Gesture::MoveOverlay { index, .. } => Some(index),
+            _ => None,
+        };
+        let drag_dx = match (&self.gesture, latest) {
+            (Gesture::MoveMain { press_x, .. }, Some(p))
+            | (Gesture::MoveOverlay { press_x, .. }, Some(p)) => p.x - press_x,
             _ => 0.0,
         };
-        for (i, view) in views.iter().enumerate() {
-            let (_, xa, xb) = spans[i];
-            let mut clip_rect = Rect::from_min_max(
-                Pos2::new(xa + 1.0, tracks.top() + 10.0),
-                Pos2::new(xb - 1.0, tracks.bottom() - 10.0),
-            );
-            if moving_from == Some(i) {
-                clip_rect = clip_rect.translate(Vec2::new(move_dx, 0.0));
+
+        for it in &items {
+            let mut r = it.rect;
+            if moving == Some(it.index) || moving_overlay == Some(it.index) {
+                r = r.translate(Vec2::new(drag_dx, 0.0));
             }
-            let color = CLIP_COLORS[i % CLIP_COLORS.len()];
-            painter.rect_filled(clip_rect, 3.0, color);
-            let band = Rect::from_min_size(clip_rect.min, Vec2::new(clip_rect.width(), 20.0));
+            let base = match &it.kind {
+                ClipKind::Media if it.overlay => OVERLAY_COLOR,
+                ClipKind::Media => CLIP_COLORS[it.index % CLIP_COLORS.len()],
+                ClipKind::Title { .. } => TITLE_COLOR,
+                ClipKind::Solid { .. } => Color32::from_rgb(90, 90, 96),
+            };
+            painter.rect_filled(r, 3.0, base);
             painter.rect_filled(
-                band,
+                Rect::from_min_size(r.min, Vec2::new(r.width(), 20.0)),
                 egui::CornerRadius {
                     nw: 3,
                     ne: 3,
                     sw: 0,
                     se: 0,
                 },
-                color.gamma_multiply(0.55),
+                base.gamma_multiply(0.55),
             );
-            let stroke = if self.selected == Some(i) {
-                Stroke::new(2.0, TEXT)
-            } else if view.missing {
-                Stroke::new(2.0, MISSING)
-            } else {
-                Stroke::NONE
-            };
-            if stroke != Stroke::NONE {
-                painter.rect_stroke(clip_rect, 3.0, stroke, egui::StrokeKind::Inside);
+            if self.selected == Some(it.index) {
+                painter.rect_stroke(r, 3.0, Stroke::new(2.0, TEXT), egui::StrokeKind::Inside);
+            } else if it.missing {
+                painter.rect_stroke(r, 3.0, Stroke::new(2.0, MISSING), egui::StrokeKind::Inside);
             }
-            let max_chars = ((clip_rect.width() - 12.0) / 7.0).max(0.0) as usize;
-            let label = if view.missing {
-                format!(
-                    "Missing: {}",
-                    truncate(&view.label, max_chars.saturating_sub(9))
-                )
-            } else {
-                truncate(&view.label, max_chars)
-            };
+            let max_chars = ((r.width() - 12.0) / 7.0).max(0.0) as usize;
             if max_chars >= 3 {
+                let label = if it.missing {
+                    format!(
+                        "Missing: {}",
+                        truncate(&it.label, max_chars.saturating_sub(9))
+                    )
+                } else {
+                    truncate(&it.label, max_chars)
+                };
                 painter.text(
-                    clip_rect.left_top() + Vec2::new(7.0, 3.0),
+                    r.left_top() + Vec2::new(7.0, 3.0),
                     Align2::LEFT_TOP,
                     label,
                     FontId::proportional(12.0),
                     TEXT,
                 );
                 painter.text(
-                    clip_rect.right_bottom() - Vec2::new(7.0, 5.0),
+                    r.right_bottom() - Vec2::new(7.0, 5.0),
                     Align2::RIGHT_BOTTOM,
-                    fmt_clock(view.duration),
+                    fmt_clock(it.duration),
                     FontId::proportional(11.0),
                     TEXT.gamma_multiply(0.85),
                 );
             }
         }
 
-        // Playhead.
         let px = x_of(self.playhead);
         painter.line_segment(
-            [Pos2::new(px, ruler.top()), Pos2::new(px, tracks.bottom())],
+            [Pos2::new(px, ruler.top()), Pos2::new(px, rect.bottom())],
             Stroke::new(2.0, PLAYHEAD),
         );
         painter.rect_filled(
@@ -1106,52 +1532,56 @@ impl ClipwrightApp {
             2.0,
             PLAYHEAD,
         );
+        let _ = total;
 
-        // Gestures.
-        let hit = |x: f32| spans.iter().find(|(_, a, b)| x >= *a && x < *b).copied();
+        let hit = |p: Pos2| items.iter().rev().find(|it| it.rect.contains(p));
+        let lanes_contain = |p: Pos2| main_lane.contains(p) || over_lane.contains(p);
 
         if response.drag_started() {
             if let Some(p) = press {
-                if p.y < ruler.bottom() {
-                    self.gesture = Gesture::Scrub;
-                } else if let Some((index, xa, xb)) = hit(p.x) {
-                    let clip = self.editor.timeline().clips[index].clone();
-                    let selected = self.selected == Some(index);
-                    let max_out = self
-                        .durations
-                        .get(&clip.source)
-                        .copied()
-                        .unwrap_or(clip.src_out)
-                        .max(clip.src_out);
-                    self.gesture = if selected && (p.x - xa).abs() <= HANDLE_PX {
-                        Gesture::Trim {
-                            index,
-                            left: true,
-                            press_x: p.x,
-                            orig_in: clip.src_in,
-                            orig_out: clip.src_out,
-                            max_out,
-                            before: self.editor.timeline().clone(),
+                match (p.y < ruler.bottom(), hit(p)) {
+                    (false, Some(it)) if lanes_contain(p) => {
+                        let index = it.index;
+                        let clip = tl.clips[index].clone();
+                        self.selected = Some(index);
+                        if it.overlay {
+                            self.gesture = Gesture::MoveOverlay {
+                                index,
+                                press_x: p.x,
+                                orig_start: starts[index],
+                                before: tl.clone(),
+                            };
+                        } else {
+                            let selected_edge = self.selected == Some(index);
+                            let on_left =
+                                selected_edge && (p.x - it.rect.left()).abs() <= HANDLE_PX;
+                            let on_right =
+                                selected_edge && (p.x - it.rect.right()).abs() <= HANDLE_PX;
+                            if on_left || on_right {
+                                let max_out = match self.durations.get(&clip.source) {
+                                    Some(d) if matches!(clip.kind, ClipKind::Media) => {
+                                        d.max(clip.src_out)
+                                    }
+                                    _ => clip.src_out,
+                                };
+                                self.gesture = Gesture::Trim {
+                                    index,
+                                    left: on_left,
+                                    press_x: p.x,
+                                    orig_in: clip.src_in,
+                                    orig_out: clip.src_out,
+                                    max_out,
+                                    before: tl.clone(),
+                                };
+                            } else {
+                                self.gesture = Gesture::MoveMain {
+                                    from: index,
+                                    press_x: p.x,
+                                };
+                            }
                         }
-                    } else if selected && (p.x - xb).abs() <= HANDLE_PX {
-                        Gesture::Trim {
-                            index,
-                            left: false,
-                            press_x: p.x,
-                            orig_in: clip.src_in,
-                            orig_out: clip.src_out,
-                            max_out,
-                            before: self.editor.timeline().clone(),
-                        }
-                    } else {
-                        Gesture::Move {
-                            from: index,
-                            press_x: p.x,
-                        }
-                    };
-                    self.selected = Some(index);
-                } else {
-                    self.gesture = Gesture::Scrub;
+                    }
+                    _ => self.gesture = Gesture::Scrub,
                 }
             }
         }
@@ -1191,27 +1621,57 @@ impl ClipwrightApp {
                     }
                 }
             }
-            Gesture::Move { .. } | Gesture::Idle => {}
+            Gesture::MoveOverlay {
+                index,
+                press_x,
+                orig_start,
+                ..
+            } => {
+                if response.dragged() {
+                    if let Some(p) = latest {
+                        let start = (orig_start + ((p.x - press_x) / zoom) as f64).max(0.0);
+                        self.editor.edit_untracked(|tl| {
+                            if let Some(clip) = tl.clips.get_mut(index) {
+                                clip.start = start;
+                            }
+                        });
+                    }
+                }
+            }
+            Gesture::MoveMain { .. } | Gesture::Idle => {}
         }
 
         if response.drag_stopped() {
             let finished = std::mem::replace(&mut self.gesture, Gesture::Idle);
             match finished {
-                Gesture::Trim { before, .. } => {
+                Gesture::Trim { before, .. } | Gesture::MoveOverlay { before, .. } => {
                     self.editor.commit_history(before);
-                    self.set_status("Trimmed the clip.");
+                    self.set_status("Updated the clip.");
                 }
-                Gesture::Move { from, .. } => {
+                Gesture::MoveMain { from, .. } => {
                     if let Some(p) = latest {
                         let tp = t_of(p.x);
-                        let target = views
+                        let others: Vec<usize> = tl
+                            .main_indices()
+                            .into_iter()
+                            .filter(|&i| i != from)
+                            .collect();
+                        let target_pos = others
                             .iter()
-                            .enumerate()
-                            .filter(|(i, _)| *i != from)
-                            .filter(|(_, v)| v.start + v.duration / 2.0 < tp)
+                            .filter(|&&i| starts[i] + tl.clips[i].duration() / 2.0 < tp)
                             .count();
-                        if target != from && self.editor.move_clip(from, target).is_ok() {
-                            self.selected = Some(target);
+                        let to = if target_pos < others.len() {
+                            let g = others[target_pos];
+                            if g > from {
+                                g - 1
+                            } else {
+                                g
+                            }
+                        } else {
+                            tl.clips.len() - 1
+                        };
+                        if to != from && self.editor.move_clip(from, to).is_ok() {
+                            self.selected = Some(to);
                             self.set_status("Moved the clip.");
                         }
                     }
@@ -1220,25 +1680,22 @@ impl ClipwrightApp {
             }
         } else if response.clicked() {
             if let Some(p) = response.interact_pointer_pos() {
-                if p.y < ruler.bottom() {
-                    self.playhead = t_of(p.x).min(total);
-                } else {
-                    self.selected = hit(p.x).map(|(i, _, _)| i);
-                    self.playhead = t_of(p.x).min(total);
-                }
                 self.playing = false;
+                self.playhead = t_of(p.x).min(total);
+                if p.y >= ruler.bottom() {
+                    self.selected = hit(p).map(|it| it.index);
+                }
             }
         }
 
         if response.hovered() {
-            if let Some(p) = latest {
-                if p.y >= ruler.bottom() {
-                    if let Some(i) = self.selected {
-                        if let Some((_, xa, xb)) = spans.get(i).copied() {
-                            if (p.x - xa).abs() <= HANDLE_PX || (p.x - xb).abs() <= HANDLE_PX {
-                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                            }
-                        }
+            if let (Some(p), Some(i)) = (latest, self.selected) {
+                if let Some(it) = items.iter().find(|it| it.index == i && !it.overlay) {
+                    if lanes_contain(p)
+                        && ((p.x - it.rect.left()).abs() <= HANDLE_PX
+                            || (p.x - it.rect.right()).abs() <= HANDLE_PX)
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                     }
                 }
             }
@@ -1257,13 +1714,17 @@ impl eframe::App for ClipwrightApp {
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::bottom("timeline")
-            .default_size(250.0)
+            .default_size(300.0)
             .resizable(true)
             .show(ui, |ui| self.timeline_panel(ui));
         egui::Panel::left("bin")
             .default_size(240.0)
             .resizable(true)
             .show(ui, |ui| self.media_bin(ui));
+        egui::Panel::right("inspector")
+            .default_size(300.0)
+            .resizable(true)
+            .show(ui, |ui| self.inspector(ui));
         egui::CentralPanel::default().show(ui, |ui| self.preview_panel(&ctx, ui));
     }
 }
@@ -1292,7 +1753,7 @@ fn resolution_label(info: &MediaInfo) -> String {
     format!("{}x{}", info.width, info.height)
 }
 
-/// Shows a duration as m:ss.
+/// Shows a duration as m:ss.s.
 fn fmt_clock(seconds: f64) -> String {
     let total = seconds.max(0.0);
     let minutes = (total / 60.0).floor() as u64;
@@ -1300,7 +1761,6 @@ fn fmt_clock(seconds: f64) -> String {
     format!("{minutes}:{secs:04.1}")
 }
 
-/// Ruler label: whole seconds, with decimals when ticks are finer than a second.
 fn short_clock(t: f64, step: f64) -> String {
     let minutes = (t / 60.0).floor() as u64;
     if step < 1.0 {
@@ -1312,7 +1772,6 @@ fn short_clock(t: f64, step: f64) -> String {
     }
 }
 
-/// Timecode as hh:mm:ss:ff, using the project frame rate for the frame count.
 fn timecode(t: f64, fps: u32) -> String {
     let fps = fps.max(1) as u64;
     let frames = (t.max(0.0) * fps as f64).round() as u64;
@@ -1326,7 +1785,6 @@ fn timecode(t: f64, fps: u32) -> String {
     )
 }
 
-/// Picks a ruler tick spacing that keeps labels at least ~70 px apart.
 fn tick_step(zoom: f32) -> f64 {
     for step in [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0] {
         if step as f32 * zoom >= 70.0 {

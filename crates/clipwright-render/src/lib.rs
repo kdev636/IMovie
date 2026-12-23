@@ -1,0 +1,326 @@
+//! CPU rendering of effects for the live preview.
+//!
+//! Each effect here is the preview twin of an FFmpeg filter in the export
+//! planner. Colour correction, blur, vignette and grain follow the same
+//! formulas as their filters, and the parity test in `tests/` checks the
+//! output against FFmpeg within a stated tolerance. Effects marked "export
+//! only" in `supports` are not previewed yet.
+
+use clipwright_core::effects::{Effect, Param};
+
+/// Packed RGBA8 image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+impl Frame {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0; width * height * 4],
+        }
+    }
+
+    pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Option<Self> {
+        (rgba.len() == width * height * 4).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
+/// Effects the preview can draw. Others are export only.
+pub fn supports(id: &str) -> bool {
+    matches!(
+        id,
+        "color"
+            | "blur"
+            | "vignette"
+            | "grain"
+            | "mirror"
+            | "zoom"
+            | "rotate"
+            | "chroma"
+            | "opacity"
+    )
+}
+
+/// Applies the enabled, previewable effects to `frame` at clip-local time `t`.
+pub fn render_clip(frame: &mut Frame, effects: &[Effect], t: f64) {
+    for effect in effects.iter().filter(|e| e.enabled) {
+        apply(frame, effect, t);
+    }
+}
+
+fn apply(frame: &mut Frame, effect: &Effect, t: f64) {
+    let at = |p: &Param| p.at(t);
+    match effect.id.as_str() {
+        "color" => {
+            let brightness = at(&effect.param("brightness"));
+            let contrast = at(&effect.param("contrast"));
+            let saturation = at(&effect.param("saturation"));
+            let gamma = at(&effect.param("gamma"));
+            color(frame, brightness, contrast, saturation, gamma);
+        }
+        "blur" => {
+            let sigma = at(&effect.param("sigma"));
+            if sigma > 0.01 {
+                blur(frame, sigma);
+            }
+        }
+        "vignette" => {
+            let s = at(&effect.param("strength"));
+            if s > 0.01 {
+                vignette(frame, s);
+            }
+        }
+        "grain" => {
+            let strength = at(&effect.param("strength"));
+            if strength > 0.01 {
+                grain(frame, strength, t);
+            }
+        }
+        "mirror" => {
+            if at(&effect.param("on")) > 0.5 {
+                mirror(frame);
+            }
+        }
+        "zoom" => {
+            let z = at(&effect.param("amount"));
+            if z > 1.001 {
+                zoom(frame, z);
+            }
+        }
+        "rotate" => {
+            let deg = at(&effect.param("degrees"));
+            if deg.abs() > 0.01 {
+                rotate(frame, deg.to_radians());
+            }
+        }
+        "chroma" => {
+            let key = match at(&effect.param("key")).round() as i32 {
+                1 => [0.0, 0.0, 1.0],
+                2 => [1.0, 0.0, 0.0],
+                _ => [0.0, 1.0, 0.0],
+            };
+            chroma_key(
+                frame,
+                key,
+                at(&effect.param("similarity")),
+                at(&effect.param("blend")),
+            );
+        }
+        "opacity" => {
+            let a = at(&effect.param("amount")).clamp(0.0, 1.0);
+            for px in frame.rgba.chunks_exact_mut(4) {
+                px[3] = (px[3] as f64 * a).round() as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Brightness, contrast, gamma and saturation on 0..1 values, in the same order as FFmpeg's eq.
+pub fn color(frame: &mut Frame, brightness: f64, contrast: f64, saturation: f64, gamma: f64) {
+    let inv_gamma = 1.0 / gamma.max(1e-6);
+    for px in frame.rgba.chunks_exact_mut(4) {
+        let mut c = [0.0f64; 3];
+        for k in 0..3 {
+            let v = px[k] as f64 / 255.0;
+            let v = ((v - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0);
+            c[k] = v.powf(inv_gamma);
+        }
+        let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        for k in 0..3 {
+            let v = (lum + (c[k] - lum) * saturation).clamp(0.0, 1.0);
+            px[k] = (v * 255.0).round() as u8;
+        }
+    }
+}
+
+/// Approximates a Gaussian blur with three box blurs per axis.
+pub fn blur(frame: &mut Frame, sigma: f64) {
+    // Three box passes of width w have variance (w^2 - 1) / 4 per pass, so
+    // pick w to match sigma^2 and convert to a radius.
+    let radius = (((4.0 * sigma * sigma + 1.0).sqrt() - 1.0) / 2.0)
+        .round()
+        .max(1.0) as usize;
+    for _ in 0..3 {
+        box_blur_h(frame, radius);
+        box_blur_v(frame, radius);
+    }
+}
+
+fn box_blur_h(frame: &mut Frame, r: usize) {
+    let (w, h) = (frame.width, frame.height);
+    let src = frame.rgba.clone();
+    let window = (2 * r + 1) as u32;
+    for y in 0..h {
+        for c in 0..4 {
+            let mut sum: u32 = 0;
+            for x in 0..=r.min(w - 1) {
+                sum += src[(y * w + x) * 4 + c] as u32;
+            }
+            for x in 0..w {
+                let out = (sum + window / 2) / window;
+                frame.rgba[(y * w + x) * 4 + c] = out as u8;
+                let add = x + r + 1;
+                if add < w {
+                    sum += src[(y * w + add) * 4 + c] as u32;
+                }
+                if x >= r {
+                    sum -= src[(y * w + (x - r)) * 4 + c] as u32;
+                }
+            }
+        }
+    }
+}
+
+fn box_blur_v(frame: &mut Frame, r: usize) {
+    let (w, h) = (frame.width, frame.height);
+    let src = frame.rgba.clone();
+    let window = (2 * r + 1) as u32;
+    for x in 0..w {
+        for c in 0..4 {
+            let mut sum: u32 = 0;
+            for y in 0..=r.min(h - 1) {
+                sum += src[(y * w + x) * 4 + c] as u32;
+            }
+            for y in 0..h {
+                let out = (sum + window / 2) / window;
+                frame.rgba[(y * w + x) * 4 + c] = out as u8;
+                let add = y + r + 1;
+                if add < h {
+                    sum += src[(add * w + x) * 4 + c] as u32;
+                }
+                if y >= r {
+                    sum -= src[((y - r) * w + x) * 4 + c] as u32;
+                }
+            }
+        }
+    }
+}
+
+/// Darkens the corners. `strength` 0..1, following the export's lens-angle mapping.
+pub fn vignette(frame: &mut Frame, strength: f64) {
+    let (w, h) = (frame.width as f64, frame.height as f64);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let max_d = (cx * cx + cy * cy).sqrt();
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let d = (((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt()) / max_d;
+            let factor = (1.0 - strength * d * d).clamp(0.0, 1.0);
+            let i = (y * frame.width + x) * 4;
+            for c in 0..3 {
+                frame.rgba[i + c] = (frame.rgba[i + c] as f64 * factor).round() as u8;
+            }
+        }
+    }
+}
+
+/// Adds seeded per-pixel noise. The seed changes with time, so grain moves.
+pub fn grain(frame: &mut Frame, strength: f64, t: f64) {
+    let seed = (t * 25.0).floor() as u64;
+    let amp = strength / 100.0 * 255.0 * 0.5;
+    for (i, px) in frame.rgba.chunks_exact_mut(4).enumerate() {
+        let n = hash01(seed, i as u64) * 2.0 - 1.0;
+        for c in 0..3 {
+            px[c] = (px[c] as f64 + n * amp).clamp(0.0, 255.0).round() as u8;
+        }
+    }
+}
+
+fn hash01(seed: u64, i: u64) -> f64 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+pub fn mirror(frame: &mut Frame) {
+    let w = frame.width;
+    for y in 0..frame.height {
+        for x in 0..w / 2 {
+            let a = (y * w + x) * 4;
+            let b = (y * w + (w - 1 - x)) * 4;
+            for c in 0..4 {
+                frame.rgba.swap(a + c, b + c);
+            }
+        }
+    }
+}
+
+/// Crops the centre by `zoom` and scales it back to the frame size (nearest neighbour).
+pub fn zoom(frame: &mut Frame, zoom: f64) {
+    let src = frame.clone();
+    let (w, h) = (frame.width as f64, frame.height as f64);
+    let (cw, ch) = (w / zoom, h / zoom);
+    let (ox, oy) = ((w - cw) / 2.0, (h - ch) / 2.0);
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let sx = (ox + (x as f64 + 0.5) * cw / w).floor().clamp(0.0, w - 1.0) as usize;
+            let sy = (oy + (y as f64 + 0.5) * ch / h).floor().clamp(0.0, h - 1.0) as usize;
+            let (di, si) = ((y * frame.width + x) * 4, (sy * src.width + sx) * 4);
+            frame.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+        }
+    }
+}
+
+/// Rotates about the centre (nearest neighbour), filling with black.
+pub fn rotate(frame: &mut Frame, radians: f64) {
+    let src = frame.clone();
+    let (w, h) = (frame.width as f64, frame.height as f64);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (s, c) = radians.sin_cos();
+    for y in 0..frame.height {
+        for x in 0..frame.width {
+            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+            let sx = cx + dx * c + dy * s;
+            let sy = cy - dx * s + dy * c;
+            let di = (y * frame.width + x) * 4;
+            if sx >= 0.0 && sy >= 0.0 && sx < w && sy < h {
+                let si = (sy as usize * src.width + sx as usize) * 4;
+                frame.rgba[di..di + 4].copy_from_slice(&src.rgba[si..si + 4]);
+            } else {
+                frame.rgba[di..di + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+}
+
+/// Sets alpha from the distance to a key colour (0..1 RGB). Pixels near the key become transparent.
+/// The preview uses RGB distance. The export uses FFmpeg's chromakey, so edges differ slightly.
+pub fn chroma_key(frame: &mut Frame, key: [f64; 3], similarity: f64, blend: f64) {
+    let blend = blend.max(1e-3);
+    for px in frame.rgba.chunks_exact_mut(4) {
+        let dr = px[0] as f64 / 255.0 - key[0];
+        let dg = px[1] as f64 / 255.0 - key[1];
+        let db = px[2] as f64 / 255.0 - key[2];
+        let d = ((dr * dr + dg * dg + db * db) / 3.0).sqrt();
+        let alpha = ((d - similarity) / blend).clamp(0.0, 1.0);
+        px[3] = (px[3] as f64 * alpha).round() as u8;
+    }
+}
+
+/// Alpha-composites `over` onto `base` using `over`'s alpha channel. Sizes must match.
+pub fn composite_over(base: &mut Frame, over: &Frame) {
+    if base.width != over.width || base.height != over.height {
+        return;
+    }
+    for (b, o) in base.rgba.chunks_exact_mut(4).zip(over.rgba.chunks_exact(4)) {
+        let a = o[3] as f64 / 255.0;
+        if a <= 0.0 {
+            continue;
+        }
+        for c in 0..3 {
+            b[c] = (o[c] as f64 * a + b[c] as f64 * (1.0 - a)).round() as u8;
+        }
+        b[3] = 255;
+    }
+}

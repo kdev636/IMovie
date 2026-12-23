@@ -1,28 +1,65 @@
-//! The timeline: an ordered list of clips laid end to end.
+//! The timeline: clips on a main track plus overlay tracks.
 //!
-//! Each clip references a slice of a source file (`src_in..src_out`). Clips
-//! play back-to-back, so a clip's position on the timeline is the sum of the
-//! durations of the clips before it.
+//! Track 0 is the main track. Its clips play back to back, and a clip with a
+//! transition overlaps the clip before it by the transition's length. Overlay
+//! tracks (1 and up) place each clip at an explicit `start`.
 
+use crate::effects::{Effect, Transition};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Shortest clip (in seconds) the editor will produce. Keeps trims and splits
-/// from creating zero-length or sub-frame slivers.
+/// Shortest clip (in seconds) the editor will produce.
 pub const MIN_CLIP_SECONDS: f64 = 0.04;
+
+/// What a clip shows. Media clips read a file. Title and solid clips are generated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipKind {
+    #[default]
+    Media,
+    Title {
+        text: String,
+        font_size: u32,
+        color: String,
+    },
+    Solid {
+        color: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
+    /// Source file for media clips. Empty for generated clips.
     pub source: PathBuf,
     /// Start of the used part of the source, in seconds.
     pub src_in: f64,
-    /// End of the used part of the source, in seconds (exclusive).
+    /// End of the used part of the source (exclusive). For generated clips
+    /// this is the clip length, since `src_in` is 0.
     pub src_out: f64,
-    /// Whether the source has an audio stream. Export substitutes silence
-    /// when it does not.
+    /// Whether the source has an audio stream.
     #[serde(default = "default_true")]
     pub has_audio: bool,
+    #[serde(default)]
+    pub kind: ClipKind,
+    /// 0 is the main track. 1 and up are overlay tracks.
+    #[serde(default)]
+    pub track: u32,
+    /// Timeline start, used only on overlay tracks.
+    #[serde(default)]
+    pub start: f64,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    /// Transition from the previous main-track clip into this one.
+    #[serde(default)]
+    pub transition_in: Option<Transition>,
+    /// Clip gain in dB. Keyframeable.
+    #[serde(default)]
+    pub volume: crate::effects::Param,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 fn default_true() -> bool {
@@ -33,9 +70,22 @@ impl Clip {
     pub fn duration(&self) -> f64 {
         self.src_out - self.src_in
     }
+
+    /// Short human name for the clip.
+    pub fn label(&self) -> String {
+        match &self.kind {
+            ClipKind::Media => self
+                .source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            ClipKind::Title { text, .. } => format!("Title: {text}"),
+            ClipKind::Solid { .. } => "Solid colour".into(),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     pub clips: Vec<Clip>,
     #[serde(default = "first_id")]
@@ -44,6 +94,12 @@ pub struct Timeline {
 
 fn first_id() -> u64 {
     1
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -60,6 +116,16 @@ pub enum EditError {
     NothingToUndo,
     #[error("nothing to redo")]
     NothingToRedo,
+    #[error("unknown effect '{0}'")]
+    UnknownEffect(String),
+    #[error("no effect at position {0}")]
+    NoSuchEffect(usize),
+    #[error("unknown transition '{0}'")]
+    UnknownTransition(String),
+    #[error("transitions apply only to main-track clips after the first")]
+    BadTransitionTarget,
+    #[error("transition is longer than the clips it joins")]
+    TransitionTooLong,
 }
 
 impl Timeline {
@@ -70,35 +136,84 @@ impl Timeline {
         }
     }
 
-    pub fn total_duration(&self) -> f64 {
-        self.clips.iter().map(Clip::duration).sum()
+    pub(crate) fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 
-    /// Start time on the timeline of the clip at `index`.
-    pub fn start_of(&self, index: usize) -> f64 {
-        self.clips.iter().take(index).map(Clip::duration).sum()
+    /// Indices of main-track clips, in playback order.
+    pub fn main_indices(&self) -> Vec<usize> {
+        self.clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.track == 0)
+            .map(|(i, _)| i)
+            .collect()
     }
 
-    /// The clip under timeline time `t` and the offset into that clip's
-    /// source where `t` falls. Times at or past the end map to the last clip's
-    /// final frame.
-    pub fn locate(&self, t: f64) -> Option<(usize, f64)> {
-        if self.clips.is_empty() {
-            return None;
-        }
-        let mut start = 0.0;
+    /// Start time on the timeline of every clip, indexed like `clips`.
+    pub fn starts(&self) -> Vec<f64> {
+        let mut starts = vec![0.0; self.clips.len()];
+        let mut cursor = 0.0_f64;
+        let mut prev_end: Option<f64> = None;
         for (i, clip) in self.clips.iter().enumerate() {
-            let end = start + clip.duration();
-            if t < end {
-                return Some((i, clip.src_in + (t - start).max(0.0)));
+            if clip.track == 0 {
+                let overlap = clip
+                    .transition_in
+                    .as_ref()
+                    .map(|t| t.duration)
+                    .unwrap_or(0.0);
+                let start = match prev_end {
+                    Some(end) => (end - overlap).max(0.0),
+                    None => 0.0,
+                };
+                starts[i] = start;
+                cursor = start + clip.duration();
+                prev_end = Some(cursor);
+            } else {
+                starts[i] = clip.start;
             }
-            start = end;
         }
-        let last = self.clips.last()?;
-        Some((self.clips.len() - 1, last.src_out))
+        let _ = cursor;
+        starts
     }
 
-    /// Appends a whole source file as a clip and returns its index.
+    pub fn start_of(&self, index: usize) -> f64 {
+        self.starts().get(index).copied().unwrap_or(0.0)
+    }
+
+    /// End time of the whole timeline, including overlay clips.
+    pub fn total_duration(&self) -> f64 {
+        let starts = self.starts();
+        self.clips
+            .iter()
+            .zip(starts)
+            .map(|(c, s)| s + c.duration())
+            .fold(0.0, f64::max)
+    }
+
+    /// Main-track clip under timeline time `t`, and the source time shown there.
+    /// Times past the end map to the last main-track clip's final frame.
+    pub fn locate(&self, t: f64) -> Option<(usize, f64)> {
+        let main = self.main_indices();
+        let starts = self.starts();
+        let last = *main.last()?;
+        for &i in &main {
+            let clip = &self.clips[i];
+            let end = starts[i] + clip.duration();
+            if t >= starts[i] && t < end {
+                return Some((i, clip.src_in + (t - starts[i]).max(0.0)));
+            }
+        }
+        let clip = &self.clips[last];
+        if t < starts[last] {
+            return Some((last, clip.src_in));
+        }
+        Some((last, clip.src_out))
+    }
+
+    /// Appends a whole source file to the main track and returns its index.
     pub fn append_source(&mut self, source: PathBuf, duration: f64, has_audio: bool) -> usize {
         let id = self.allocate_id();
         self.clips.push(Clip {
@@ -107,13 +222,65 @@ impl Timeline {
             src_in: 0.0,
             src_out: duration,
             has_audio,
+            kind: ClipKind::Media,
+            track: 0,
+            start: 0.0,
+            effects: Vec::new(),
+            transition_in: None,
+            volume: Default::default(),
+            fade_in: 0.0,
+            fade_out: 0.0,
         });
         self.clips.len() - 1
     }
 
-    pub(crate) fn allocate_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+    /// Adds a clip on an overlay track at a given timeline time.
+    pub fn add_overlay(
+        &mut self,
+        track: u32,
+        start: f64,
+        kind: ClipKind,
+        source: PathBuf,
+        duration: f64,
+        has_audio: bool,
+    ) -> usize {
+        let id = self.allocate_id();
+        self.clips.push(Clip {
+            id,
+            source,
+            src_in: 0.0,
+            src_out: duration,
+            has_audio,
+            kind,
+            track: track.max(1),
+            start: start.max(0.0),
+            effects: Vec::new(),
+            transition_in: None,
+            volume: Default::default(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+        });
+        self.clips.len() - 1
+    }
+
+    /// Adds a generated clip (title or solid colour) to the end of the main track.
+    pub fn append_generated(&mut self, kind: ClipKind, duration: f64) -> usize {
+        let id = self.allocate_id();
+        self.clips.push(Clip {
+            id,
+            source: PathBuf::new(),
+            src_in: 0.0,
+            src_out: duration,
+            has_audio: false,
+            kind,
+            track: 0,
+            start: 0.0,
+            effects: Vec::new(),
+            transition_in: None,
+            volume: Default::default(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+        });
+        self.clips.len() - 1
     }
 }
