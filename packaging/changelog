@@ -1,3 +1,11 @@
+clipwright (0.5.0-1) unstable; urgency=medium
+
+  * Live preview shows transitions while the playhead moves through a cut, with
+    effects applied to both clips. Covers all 65 transitions; a few use a plain
+    cross dissolve in the preview.
+
+ -- Clipwright contributors <noreply@example.invalid>  Wed, 23 Dec 2026 12:00:00 +0000
+
 clipwright (0.4.0-1) unstable; urgency=medium
 
   * "+" between main-track clips opens the transition picker for that cut.

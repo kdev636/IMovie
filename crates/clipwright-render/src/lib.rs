@@ -8,6 +8,9 @@
 
 use clipwright_core::effects::{Effect, Param};
 
+mod transition;
+pub use transition::{is_directional, transition};
+
 /// Packed RGBA8 image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {

@@ -127,4 +127,8 @@ sound is not previewed live while you scrub.
   their start with the left edge. The length shows in the status bar while dragging.
 - The Effects tab has one-click looks and an **All effects** list that adds a single
   effect to the selected clip.
+- **Live preview:** while the playhead passes through a transition, the viewer shows
+  both clips blended, with their effects applied. The rules follow the export. A few
+  transitions (zoom in, distance, grey fade and wind) show a plain cross dissolve in
+  the preview; the export uses FFmpeg's own version.
 

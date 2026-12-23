@@ -2,7 +2,7 @@
 # Builds a Debian package for Clipwright (amd64). Output: dist/clipwright_<version>_<arch>.deb
 set -euo pipefail
 
-VERSION="${VERSION:-0.4.0-1}"
+VERSION="${VERSION:-0.5.0-1}"
 ARCH="$(dpkg --print-architecture)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG="clipwright_${VERSION}_${ARCH}"

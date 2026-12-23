@@ -4,10 +4,10 @@ use crate::audio::{self, AudioPreview, PEAKS_PER_SECOND};
 use clipwright_core::effects::{self, Effect, Param, Stage, Transition, REGISTRY, TRANSITIONS};
 use clipwright_core::AUDIO_TRACK;
 use clipwright_core::{
-    ffmpeg_args, ClipKind, Editor, ExportSettings, Project, Timeline, MIN_CLIP_SECONDS,
+    ffmpeg_args, Clip, ClipKind, Editor, ExportSettings, Project, Timeline, MIN_CLIP_SECONDS,
 };
 use clipwright_media::{probe, FrameDecoder, MediaInfo};
-use clipwright_render::{composite_over, render_clip, Frame};
+use clipwright_render::{composite_over, render_clip, transition as blend_transition, Frame};
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, KeyboardShortcut, Modifiers, Pos2, Rect, Sense, Stroke,
     Vec2,
@@ -20,6 +20,23 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// The transition playing at `t`: (outgoing clip, incoming clip, progress 0..1, kind).
+fn transition_at(tl: &Timeline, starts: &[f64], t: f64) -> Option<(usize, usize, f64, String)> {
+    let main = tl.main_indices();
+    for pos in 1..main.len() {
+        let i = main[pos];
+        let Some(tr) = tl.clips[i].transition_in.as_ref() else {
+            continue;
+        };
+        let d = tr.duration.max(0.01);
+        if t >= starts[i] && t < starts[i] + d {
+            let progress = ((t - starts[i]) / d).clamp(0.0, 1.0);
+            return Some((main[pos - 1], i, progress, tr.kind.clone()));
+        }
+    }
+    None
+}
 
 const PANEL_BG: Color32 = Color32::from_rgb(31, 27, 38);
 const CANVAS_BG: Color32 = Color32::from_rgb(18, 16, 23);
@@ -765,6 +782,34 @@ impl ClipwrightApp {
         }
     }
 
+    /// One clip's picture `local` seconds into it, with its picture effects applied.
+    fn clip_frame(&mut self, clip: &Clip, local: f64, w: u32, h: u32) -> Frame {
+        let blank = || Frame::new(w as usize, h as usize);
+        if !matches!(clip.kind, ClipKind::Media) {
+            return blank();
+        }
+        let local = local.max(0.0);
+        let src_t = (clip.src_in + local).min(clip.src_out.max(clip.src_in));
+        let Some(rgba) = self.decode_frame(&clip.source.clone(), src_t, w, h) else {
+            return blank();
+        };
+        let Some(mut frame) = Frame::from_rgba(w as usize, h as usize, rgba) else {
+            return blank();
+        };
+        let picture_effects: Vec<Effect> = clip
+            .effects
+            .iter()
+            .filter(|e| {
+                effects::spec(&e.id)
+                    .map(|s| s.stage != Stage::Overlay)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        render_clip(&mut frame, &picture_effects, local);
+        frame
+    }
+
     /// Draws the frame under the playhead: the main-track clip with its effects, then overlays on top.
     fn refresh_preview(&mut self, ctx: &egui::Context) {
         let (w, h) = self.preview_size();
@@ -773,6 +818,7 @@ impl ClipwrightApp {
         let starts = tl.starts();
         let fps = self.project.fps.max(1) as f64;
         let base = tl.locate(t);
+        let active = transition_at(&tl, &starts, t);
         let overlays: Vec<usize> = {
             let mut v: Vec<usize> = (0..tl.clips.len())
                 .filter(|&i| {
@@ -808,6 +854,12 @@ impl ClipwrightApp {
             format!("{:?}", tl.clips[i].effects).hash(&mut hasher);
             (((t - starts[i]) * fps).round() as i64).hash(&mut hasher);
         }
+        if let Some((out_i, in_i, _, kind)) = &active {
+            tl.clips[*out_i].id.hash(&mut hasher);
+            tl.clips[*in_i].id.hash(&mut hasher);
+            kind.hash(&mut hasher);
+            ((t * fps).round() as i64).hash(&mut hasher);
+        }
         let key = hasher.finish();
         if base.is_none() && overlays.is_empty() {
             self.preview = None;
@@ -819,7 +871,14 @@ impl ClipwrightApp {
         }
 
         let mut canvas = Frame::new(w as usize, h as usize);
-        if let Some((i, src_t)) = base {
+        if let Some((out_i, in_i, progress, kind)) = &active {
+            // During a transition both clips play, with their effects, and are blended.
+            let out_clip = tl.clips[*out_i].clone();
+            let in_clip = tl.clips[*in_i].clone();
+            let a = self.clip_frame(&out_clip, t - starts[*out_i], w, h);
+            let b = self.clip_frame(&in_clip, t - starts[*in_i], w, h);
+            canvas = blend_transition(&a, &b, kind, *progress);
+        } else if let Some((i, src_t)) = base {
             let clip = tl.clips[i].clone();
             let local = (t - starts[i]).max(0.0);
             if let ClipKind::Media = clip.kind {
