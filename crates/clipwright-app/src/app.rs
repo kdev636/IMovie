@@ -1311,21 +1311,38 @@ impl ClipwrightApp {
         );
         ui.add_space(6.0);
         let width = ui.available_width();
-        for &(kind, name) in TRANSITIONS.iter() {
-            if ui
-                .add(egui::Button::new(name).min_size(Vec2::new(width, 30.0)))
-                .clicked()
-            {
-                let transition = Transition {
-                    kind: kind.to_string(),
-                    duration: 1.0,
-                };
-                match self.editor.set_transition(index, Some(transition)) {
-                    Ok(()) => self.set_status(format!("Added the {name} transition.")),
-                    Err(e) => self.set_status(format!("Transition: {e}")),
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 40.0)
+            .show(ui, |ui| {
+                let mut last_group = "";
+                for spec in TRANSITIONS.iter() {
+                    if spec.group != last_group {
+                        last_group = spec.group;
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(spec.group.to_uppercase())
+                                .small()
+                                .strong()
+                                .color(TEXT_DIM),
+                        );
+                    }
+                    if ui
+                        .add(egui::Button::new(spec.name).min_size(Vec2::new(width, 26.0)))
+                        .clicked()
+                    {
+                        let transition = Transition {
+                            kind: spec.id.to_string(),
+                            duration: 1.0,
+                        };
+                        match self.editor.set_transition(index, Some(transition)) {
+                            Ok(()) => {
+                                self.set_status(format!("Added the {} transition.", spec.name))
+                            }
+                            Err(e) => self.set_status(format!("Transition: {e}")),
+                        }
+                    }
                 }
-            }
-        }
+            });
         ui.add_space(6.0);
         if ui
             .add(egui::Button::new("Remove transition").min_size(Vec2::new(width, 30.0)))
@@ -1394,23 +1411,22 @@ impl ClipwrightApp {
                     let shown = current
                         .as_ref()
                         .and_then(|t| {
-                            TRANSITIONS
-                                .iter()
-                                .find(|(k, _)| *k == t.kind)
-                                .map(|(_, n)| n.to_string())
+                            effects::transition_spec(&t.kind).map(|spec| spec.name.to_string())
                         })
                         .unwrap_or_else(|| "None".into());
                     let mut change: Option<Option<Transition>> = None;
                     egui::ComboBox::from_id_salt("transition")
+                        .height(320.0)
                         .selected_text(shown)
                         .show_ui(ui, |ui| {
                             if ui.selectable_label(current.is_none(), "None").clicked() {
                                 change = Some(None);
                             }
-                            for (kind, name) in TRANSITIONS {
+                            for spec in TRANSITIONS.iter() {
+                                let (kind, name) = (spec.id, spec.name);
                                 let selected =
-                                    current.as_ref().map(|t| t.kind == *kind).unwrap_or(false);
-                                if ui.selectable_label(selected, *name).clicked() {
+                                    current.as_ref().map(|t| t.kind == kind).unwrap_or(false);
+                                if ui.selectable_label(selected, name).clicked() {
                                     let duration =
                                         current.as_ref().map(|t| t.duration).unwrap_or(1.0);
                                     change = Some(Some(Transition {

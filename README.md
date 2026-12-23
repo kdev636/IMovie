@@ -106,3 +106,16 @@ keyframed effects, a CPU preview, and FFmpeg export with loudness normalisation.
 
 Limits: no per-clip volume meters, no automatic ducking under voice-over, and
 sound is not previewed live while you scrub.
+
+## Transitions and effects
+
+- **65 transitions**, grouped in the Transitions tab: Basic, Slide, Wipe, Shape,
+  Slice, Zoom and Pattern. 58 come from FFmpeg's built-in transition engine. The
+  other 7 are per-pixel patterns (checkerboard, ring pulse, diagonal sweep, weave,
+  shutter blinds, tile grid, zigzag rows). Each is listed under an original name.
+  The preview does not show transitions yet; the export does.
+- **New effects:** invert colours, sepia tone, warm or cool, posterise, pixelate,
+  flip vertically (picture), echo and telephone voice (sound). The picture effects
+  appear in the preview too. Sound effects are heard in the preview because the
+  preview uses the export's sound mix.
+

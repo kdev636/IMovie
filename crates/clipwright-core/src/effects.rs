@@ -243,26 +243,200 @@ pub const REGISTRY: &[EffectSpec] = &[
         stage: Stage::Audio,
         params: &[p("amount", "Amount", 0.0, 1.0, 0.0)],
     },
+    EffectSpec {
+        id: "invert",
+        name: "Invert colours",
+        category: Category::Stylise,
+        stage: Stage::Video,
+        params: &[p("on", "On (1 = yes)", 0.0, 1.0, 0.0)],
+    },
+    EffectSpec {
+        id: "sepia",
+        name: "Sepia tone",
+        category: Category::Stylise,
+        stage: Stage::Video,
+        params: &[p("strength", "Strength", 0.0, 1.0, 0.0)],
+    },
+    EffectSpec {
+        id: "warmth",
+        name: "Warm or cool",
+        category: Category::Color,
+        stage: Stage::Video,
+        params: &[p("warmth", "Warmth (-1 cool, 1 warm)", -1.0, 1.0, 0.0)],
+    },
+    EffectSpec {
+        id: "posterize",
+        name: "Posterise",
+        category: Category::Stylise,
+        stage: Stage::Video,
+        params: &[p("levels", "Levels", 2.0, 16.0, 16.0)],
+    },
+    EffectSpec {
+        id: "pixelate",
+        name: "Pixelate",
+        category: Category::Stylise,
+        stage: Stage::Video,
+        params: &[p("block", "Block size (px)", 1.0, 64.0, 1.0)],
+    },
+    EffectSpec {
+        id: "vflip",
+        name: "Flip vertically",
+        category: Category::Motion,
+        stage: Stage::Video,
+        params: &[p("on", "On (1 = yes)", 0.0, 1.0, 0.0)],
+    },
+    EffectSpec {
+        id: "echo",
+        name: "Echo",
+        category: Category::Sound,
+        stage: Stage::Audio,
+        params: &[
+            p("delay", "Delay (ms)", 0.0, 1000.0, 0.0),
+            p("decay", "Decay", 0.0, 0.95, 0.5),
+        ],
+    },
+    EffectSpec {
+        id: "telephone",
+        name: "Telephone voice",
+        category: Category::Sound,
+        stage: Stage::Audio,
+        params: &[p("on", "On (1 = yes)", 0.0, 1.0, 0.0)],
+    },
 ];
 
 pub fn spec(id: &str) -> Option<&'static EffectSpec> {
     REGISTRY.iter().find(|s| s.id == id)
 }
 
-/// Transition kinds, named as FFmpeg's xfade filter names them.
-pub const TRANSITIONS: &[(&str, &str)] = &[
-    ("fade", "Cross dissolve"),
-    ("fadeblack", "Fade through black"),
-    ("wipeleft", "Wipe left"),
-    ("wiperight", "Wipe right"),
-    ("slideleft", "Slide left"),
-    ("slideright", "Slide right"),
-    ("circleopen", "Circle open"),
-    ("pixelize", "Pixelate"),
+/// One transition in the picker. `id` is what a project stores. `xfade` is the
+/// FFmpeg transition it maps to. `expr` is the per-pixel expression used by the
+/// custom patterns, where `xfade` is "custom".
+#[derive(Debug, Clone, Copy)]
+pub struct TransitionSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub group: &'static str,
+    pub xfade: &'static str,
+    pub expr: Option<&'static str>,
+}
+
+const fn built_in(id: &'static str, name: &'static str, group: &'static str) -> TransitionSpec {
+    TransitionSpec {
+        id,
+        name,
+        group,
+        xfade: id,
+        expr: None,
+    }
+}
+
+const fn pattern(id: &'static str, name: &'static str, expr: &'static str) -> TransitionSpec {
+    TransitionSpec {
+        id,
+        name,
+        group: "Pattern",
+        xfade: "custom",
+        expr: Some(expr),
+    }
+}
+
+/// Transitions shown in the picker, grouped. 58 are built into FFmpeg's xfade
+/// filter and 7 are per-pixel patterns written as xfade expressions.
+pub const TRANSITIONS: &[TransitionSpec] = &[
+    built_in("fade", "Cross dissolve", "Basic"),
+    built_in("dissolve", "Soft dissolve", "Basic"),
+    built_in("fadeblack", "Fade through black", "Basic"),
+    built_in("fadewhite", "Fade through white", "Basic"),
+    built_in("fadegrays", "Fade to grey", "Basic"),
+    built_in("fadefast", "Quick fade", "Basic"),
+    built_in("fadeslow", "Slow fade", "Basic"),
+    built_in("hblur", "Horizontal blur", "Basic"),
+    built_in("slideleft", "Slide left", "Slide"),
+    built_in("slideright", "Slide right", "Slide"),
+    built_in("slideup", "Slide up", "Slide"),
+    built_in("slidedown", "Slide down", "Slide"),
+    built_in("smoothleft", "Smooth left", "Slide"),
+    built_in("smoothright", "Smooth right", "Slide"),
+    built_in("smoothup", "Smooth up", "Slide"),
+    built_in("smoothdown", "Smooth down", "Slide"),
+    built_in("coverleft", "Cover left", "Slide"),
+    built_in("coverright", "Cover right", "Slide"),
+    built_in("coverup", "Cover up", "Slide"),
+    built_in("coverdown", "Cover down", "Slide"),
+    built_in("revealleft", "Reveal left", "Slide"),
+    built_in("revealright", "Reveal right", "Slide"),
+    built_in("revealup", "Reveal up", "Slide"),
+    built_in("revealdown", "Reveal down", "Slide"),
+    built_in("wipeleft", "Wipe left", "Wipe"),
+    built_in("wiperight", "Wipe right", "Wipe"),
+    built_in("wipeup", "Wipe up", "Wipe"),
+    built_in("wipedown", "Wipe down", "Wipe"),
+    built_in("wipetl", "Wipe from top-left", "Wipe"),
+    built_in("wipetr", "Wipe from top-right", "Wipe"),
+    built_in("wipebl", "Wipe from bottom-left", "Wipe"),
+    built_in("wipebr", "Wipe from bottom-right", "Wipe"),
+    built_in("hlwind", "Wind left", "Wipe"),
+    built_in("hrwind", "Wind right", "Wipe"),
+    built_in("vuwind", "Wind up", "Wipe"),
+    built_in("vdwind", "Wind down", "Wipe"),
+    built_in("circleopen", "Circle open", "Shape"),
+    built_in("circleclose", "Circle close", "Shape"),
+    built_in("circlecrop", "Circle crop", "Shape"),
+    built_in("rectcrop", "Rectangle crop", "Shape"),
+    built_in("radial", "Radial sweep", "Shape"),
+    built_in("distance", "Distance blend", "Shape"),
+    built_in("vertopen", "Vertical open", "Shape"),
+    built_in("vertclose", "Vertical close", "Shape"),
+    built_in("horzopen", "Horizontal open", "Shape"),
+    built_in("horzclose", "Horizontal close", "Shape"),
+    built_in("diagtl", "Diagonal from top-left", "Shape"),
+    built_in("diagtr", "Diagonal from top-right", "Shape"),
+    built_in("diagbl", "Diagonal from bottom-left", "Shape"),
+    built_in("diagbr", "Diagonal from bottom-right", "Shape"),
+    built_in("hlslice", "Slice left", "Slice"),
+    built_in("hrslice", "Slice right", "Slice"),
+    built_in("vuslice", "Slice up", "Slice"),
+    built_in("vdslice", "Slice down", "Slice"),
+    built_in("zoomin", "Zoom in", "Zoom"),
+    built_in("squeezeh", "Squeeze horizontal", "Zoom"),
+    built_in("squeezev", "Squeeze vertical", "Zoom"),
+    built_in("pixelize", "Pixelate", "Zoom"),
+    pattern(
+        "checker",
+        "Checkerboard flip",
+        "if(gt(P,0.5*mod(floor(8*X/W)+floor(8*Y/H),2)),B,A)",
+    ),
+    pattern(
+        "ringpulse",
+        "Ring pulse",
+        "if(gt(hypot(X-W/2,Y-H/2)/hypot(W/2,H/2),1-P),B,A)",
+    ),
+    pattern("diagsweep", "Diagonal sweep", "if(gt((X+Y)/(W+H),1-P),B,A)"),
+    pattern(
+        "weave",
+        "Weave",
+        "if(gt(P,0.25+0.5*(0.5+0.5*sin(6.28318*6*X/W))),B,A)",
+    ),
+    pattern("shutter", "Shutter blinds", "if(gt(P,mod(10*X/W,1)),B,A)"),
+    pattern(
+        "tilegrid",
+        "Tile grid",
+        "if(gt(P,0.25+0.5*mod(floor(4*X/W)+floor(4*Y/H),2)),B,A)",
+    ),
+    pattern(
+        "zigzagrows",
+        "Zigzag rows",
+        "if(gt(P,0.5*(0.5+0.5*sin(6.28318*4*Y/H))),B,A)",
+    ),
 ];
 
+/// The transition with this id, if the picker offers it.
+pub fn transition_spec(id: &str) -> Option<&'static TransitionSpec> {
+    TRANSITIONS.iter().find(|t| t.id == id)
+}
+
 pub fn transition_known(kind: &str) -> bool {
-    TRANSITIONS.iter().any(|(k, _)| *k == kind)
+    transition_spec(kind).is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -47,6 +47,12 @@ pub fn supports(id: &str) -> bool {
             | "rotate"
             | "chroma"
             | "opacity"
+            | "invert"
+            | "vflip"
+            | "sepia"
+            | "warmth"
+            | "posterize"
+            | "pixelate"
     )
 }
 
@@ -114,6 +120,40 @@ fn apply(frame: &mut Frame, effect: &Effect, t: f64) {
                 at(&effect.param("similarity")),
                 at(&effect.param("blend")),
             );
+        }
+        "invert" => {
+            if at(&effect.param("on")) > 0.5 {
+                invert(frame);
+            }
+        }
+        "vflip" => {
+            if at(&effect.param("on")) > 0.5 {
+                flip_vertical(frame);
+            }
+        }
+        "sepia" => {
+            let s = at(&effect.param("strength")).clamp(0.0, 1.0);
+            if s > 0.001 {
+                sepia(frame, s);
+            }
+        }
+        "warmth" => {
+            let w = at(&effect.param("warmth")).clamp(-1.0, 1.0);
+            if w.abs() > 0.001 {
+                warmth(frame, w);
+            }
+        }
+        "posterize" => {
+            let levels = at(&effect.param("levels"));
+            if levels < 15.9 {
+                posterize(frame, levels);
+            }
+        }
+        "pixelate" => {
+            let block = at(&effect.param("block"));
+            if block > 1.5 {
+                pixelate(frame, block);
+            }
         }
         "opacity" => {
             let a = at(&effect.param("amount")).clamp(0.0, 1.0);
@@ -322,5 +362,93 @@ pub fn composite_over(base: &mut Frame, over: &Frame) {
             b[c] = (o[c] as f64 * a + b[c] as f64 * (1.0 - a)).round() as u8;
         }
         b[3] = 255;
+    }
+}
+
+pub fn invert(frame: &mut Frame) {
+    for px in frame.rgba.chunks_exact_mut(4) {
+        px[0] = 255 - px[0];
+        px[1] = 255 - px[1];
+        px[2] = 255 - px[2];
+    }
+}
+
+pub fn flip_vertical(frame: &mut Frame) {
+    let row = frame.width * 4;
+    for y in 0..frame.height / 2 {
+        let (top, bottom) = frame.rgba.split_at_mut((frame.height - 1 - y) * row);
+        top[y * row..(y + 1) * row].swap_with_slice(&mut bottom[..row]);
+    }
+}
+
+/// Blends each pixel toward sepia by `s`. Same matrix as the export.
+pub fn sepia(frame: &mut Frame, s: f64) {
+    let k = 1.0 - s;
+    let m = [
+        [k + s * 0.393, s * 0.769, s * 0.189],
+        [s * 0.349, k + s * 0.686, s * 0.168],
+        [s * 0.272, s * 0.534, k + s * 0.131],
+    ];
+    for px in frame.rgba.chunks_exact_mut(4) {
+        let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+        for (c, row) in m.iter().enumerate() {
+            let v = row[0] * r + row[1] * g + row[2] * b;
+            px[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Warms (w > 0) or cools (w < 0) by scaling red and blue, as the export does.
+pub fn warmth(frame: &mut Frame, w: f64) {
+    let (rr, bb) = (1.0 + 0.2 * w, 1.0 - 0.2 * w);
+    for px in frame.rgba.chunks_exact_mut(4) {
+        px[0] = (px[0] as f64 * rr).round().clamp(0.0, 255.0) as u8;
+        px[2] = (px[2] as f64 * bb).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Reduces each channel to `levels` steps.
+pub fn posterize(frame: &mut Frame, levels: f64) {
+    let step = 256.0 / levels.max(2.0);
+    for px in frame.rgba.chunks_exact_mut(4) {
+        for c in &mut px[..3] {
+            *c = ((*c as f64 / step).floor() * step).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Replaces each square block of about `block` pixels with its average colour.
+pub fn pixelate(frame: &mut Frame, block: f64) {
+    let (w, h) = (frame.width, frame.height);
+    let cell = block.max(1.0);
+    let mut by = 0usize;
+    while by < h {
+        let ey = ((by as f64 + cell) as usize).min(h);
+        let mut bx = 0usize;
+        while bx < w {
+            let ex = ((bx as f64 + cell) as usize).min(w);
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            for y in by..ey {
+                for x in bx..ex {
+                    let i = (y * w + x) * 4;
+                    for c in 0..3 {
+                        sum[c] += frame.rgba[i + c] as u64;
+                    }
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                let avg = [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8];
+                for y in by..ey {
+                    for x in bx..ex {
+                        let i = (y * w + x) * 4;
+                        frame.rgba[i..i + 3].copy_from_slice(&avg);
+                    }
+                }
+            }
+            bx = ex;
+        }
+        by = ey;
     }
 }

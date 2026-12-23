@@ -6,7 +6,7 @@
 //! Arguments are returned as a vector, never a shell string, so file names
 //! with spaces or quotes are safe.
 
-use crate::effects::{spec, Effect, Stage, Transition};
+use crate::effects::{self, spec, Effect, Stage, Transition};
 use crate::project::Project;
 use crate::timeline::{Clip, ClipKind, EditError, Timeline};
 use std::ffi::OsString;
@@ -62,6 +62,37 @@ fn drawtext_escape(text: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// The colour matrix that blends a picture toward sepia by `s` (0..1).
+/// Used by both the FFmpeg export and the preview, so they agree.
+pub fn sepia_matrix(s: f64) -> String {
+    let k = 1.0 - s;
+    format!(
+        "rr={:.4}:rg={:.4}:rb={:.4}:gr={:.4}:gg={:.4}:gb={:.4}:br={:.4}:bg={:.4}:bb={:.4}",
+        k + s * 0.393,
+        s * 0.769,
+        s * 0.189,
+        s * 0.349,
+        k + s * 0.686,
+        s * 0.168,
+        s * 0.272,
+        s * 0.534,
+        k + s * 0.131
+    )
+}
+
+/// The FFmpeg transition name, and the extra option for custom patterns.
+fn xfade_args(kind: &str) -> (&'static str, String) {
+    match effects::transition_spec(kind) {
+        Some(spec) => (
+            spec.xfade,
+            spec.expr
+                .map(|e| format!(":expr='{e}'"))
+                .unwrap_or_default(),
+        ),
+        None => ("fade", String::new()),
+    }
 }
 
 /// Maps an effect to FFmpeg filters. Returns (before format conversion, after it).
@@ -154,6 +185,55 @@ fn picture_effect(effect: &Effect, w: u32, h: u32, time_var: &str) -> (Vec<Strin
                 post.push(format!("colorchannelmixer=aa={a:.4}"));
             }
         }
+        "invert" => {
+            if at0("on") > 0.5 {
+                pre.push("negate".into());
+            }
+        }
+        "vflip" => {
+            if at0("on") > 0.5 {
+                pre.push("vflip".into());
+            }
+        }
+        "sepia" => {
+            let s = at0("strength");
+            if s > 0.001 {
+                let m = sepia_matrix(s);
+                pre.push("format=rgb24".into());
+                pre.push(format!("colorchannelmixer={m}"));
+                pre.push("format=yuv420p".into());
+            }
+        }
+        "warmth" => {
+            let w = at0("warmth");
+            if w.abs() > 0.001 {
+                pre.push("format=rgb24".into());
+                pre.push(format!(
+                    "colorchannelmixer=rr={:.4}:bb={:.4}",
+                    1.0 + 0.2 * w,
+                    1.0 - 0.2 * w
+                ));
+                pre.push("format=yuv420p".into());
+            }
+        }
+        "posterize" => {
+            let levels = at0("levels");
+            if levels < 15.9 {
+                let step = 256.0 / levels.max(2.0);
+                let f = format!("floor(val/{step:.4})*{step:.4}");
+                pre.push(format!("lutyuv=y='{f}':u='{f}':v='{f}'"));
+            }
+        }
+        "pixelate" => {
+            let block = at0("block");
+            if block > 1.5 {
+                let bw = ((w as f64 / block).round() as u32).max(2) & !1;
+                let bh = ((h as f64 / block).round() as u32).max(2) & !1;
+                pre.push(format!(
+                    "scale={bw}:{bh}:flags=area,scale={w}:{h}:flags=neighbor"
+                ));
+            }
+        }
         _ => {}
     }
     let _ = v;
@@ -180,6 +260,21 @@ fn audio_effect(effect: &Effect) -> Vec<String> {
                 out.push(format!(
                     "acompressor=threshold=-20dB:ratio={ratio:.2}:attack=20:release=250"
                 ));
+            }
+        }
+        "echo" => {
+            let delay = effect.value("delay");
+            if delay > 0.5 {
+                out.push(format!(
+                    "aecho=0.8:0.88:{delay:.0}:{:.2}",
+                    effect.value("decay")
+                ));
+            }
+        }
+        "telephone" => {
+            if effect.value("on") > 0.5 {
+                out.push("highpass=f=300".into());
+                out.push("lowpass=f=3400".into());
             }
         }
         _ => {}
@@ -461,9 +556,9 @@ pub fn ffmpeg_args(
             let d = tr.duration;
             let offset = (len - d).max(0.0);
             let next = format!("xv{j}");
+            let (xname, xextra) = xfade_args(&tr.kind);
             g.push(format!(
-                "[{acc}][v{j}]xfade=transition={}:duration={d:.6}:offset={offset:.6}[{next}]",
-                tr.kind
+                "[{acc}][v{j}]xfade=transition={xname}:duration={d:.6}:offset={offset:.6}{xextra}[{next}]"
             ));
             acc = next;
             len += timeline.clips[j].duration() - d;
