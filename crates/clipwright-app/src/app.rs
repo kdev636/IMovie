@@ -13,22 +13,26 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PANEL_BG: Color32 = Color32::from_rgb(26, 29, 34);
-const CANVAS_BG: Color32 = Color32::from_rgb(12, 13, 16);
-const RULER_BG: Color32 = Color32::from_rgb(34, 38, 45);
-const TEXT: Color32 = Color32::from_rgb(226, 230, 236);
-const TEXT_DIM: Color32 = Color32::from_rgb(138, 146, 158);
-const ACCENT: Color32 = Color32::from_rgb(43, 179, 163);
-const PLAYHEAD: Color32 = Color32::from_rgb(255, 184, 77);
-const MISSING: Color32 = Color32::from_rgb(214, 74, 74);
+const PANEL_BG: Color32 = Color32::from_rgb(31, 27, 38);
+const CANVAS_BG: Color32 = Color32::from_rgb(18, 16, 23);
+const RULER_BG: Color32 = Color32::from_rgb(44, 39, 52);
+const CARD_BG: Color32 = Color32::from_rgb(42, 36, 51);
+const CARD_HOVER: Color32 = Color32::from_rgb(58, 49, 70);
+const TEXT: Color32 = Color32::from_rgb(242, 237, 230);
+const TEXT_DIM: Color32 = Color32::from_rgb(154, 144, 160);
+const ACCENT: Color32 = Color32::from_rgb(255, 122, 89);
+const PLAYHEAD: Color32 = Color32::from_rgb(127, 232, 208);
+const MISSING: Color32 = Color32::from_rgb(232, 84, 96);
 const CLIP_COLORS: [Color32; 6] = [
-    Color32::from_rgb(38, 118, 134),
-    Color32::from_rgb(66, 92, 150),
-    Color32::from_rgb(104, 80, 146),
-    Color32::from_rgb(98, 130, 64),
-    Color32::from_rgb(150, 96, 68),
-    Color32::from_rgb(138, 66, 104),
+    Color32::from_rgb(104, 62, 118),
+    Color32::from_rgb(62, 92, 128),
+    Color32::from_rgb(132, 76, 60),
+    Color32::from_rgb(64, 110, 90),
+    Color32::from_rgb(120, 100, 52),
+    Color32::from_rgb(82, 68, 130),
 ];
+const THUMB_W: u32 = 188;
+const THUMB_H: u32 = 106;
 
 const RULER_H: f32 = 24.0;
 const PAD: f32 = 12.0;
@@ -46,7 +50,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.panel_fill = PANEL_BG;
     visuals.window_fill = PANEL_BG;
     visuals.extreme_bg_color = CANVAS_BG;
-    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.6);
+    visuals.selection.bg_fill = ACCENT.gamma_multiply(0.5);
     visuals.hyperlink_color = ACCENT;
     ctx.set_visuals(visuals);
 }
@@ -89,6 +93,8 @@ enum Gesture {
 struct BinItem {
     path: PathBuf,
     info: MediaInfo,
+    thumb: Option<egui::TextureHandle>,
+    thumb_tried: bool,
 }
 
 struct ExportJob {
@@ -183,7 +189,12 @@ impl ClipwrightApp {
             match probe(&path) {
                 Ok(info) if info.has_video && info.duration > 0.0 => {
                     self.durations.insert(path.clone(), info.duration);
-                    self.bin.push(BinItem { path, info });
+                    self.bin.push(BinItem {
+                        path,
+                        info,
+                        thumb: None,
+                        thumb_tried: false,
+                    });
                     added += 1;
                 }
                 Ok(_) => rejected.push(file_name(&path)),
@@ -735,15 +746,50 @@ impl ClipwrightApp {
         });
     }
 
+    /// Decodes one thumbnail per bin item, once, from a frame a quarter of the way in.
+    fn ensure_thumbnails(&mut self, ctx: &egui::Context) {
+        for i in 0..self.bin.len() {
+            if self.bin[i].thumb.is_some() || self.bin[i].thumb_tried {
+                continue;
+            }
+            self.bin[i].thumb_tried = true;
+            let path = self.bin[i].path.clone();
+            let at = self.bin[i].info.duration * 0.25;
+            if !self.decoders.contains_key(&path) {
+                if let Ok(decoder) = FrameDecoder::open(&path) {
+                    self.decoders.insert(path.clone(), decoder);
+                }
+            }
+            let Some(decoder) = self.decoders.get_mut(&path) else {
+                continue;
+            };
+            if let Ok(rgba) = decoder.frame_at(at, THUMB_W, THUMB_H) {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [THUMB_W as usize, THUMB_H as usize],
+                    &rgba,
+                );
+                self.bin[i].thumb =
+                    Some(ctx.load_texture(format!("bin-{i}"), image, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+
     fn media_bin(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Media");
+        let ctx = ui.ctx().clone();
+        self.ensure_thumbnails(&ctx);
+        ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Click to add to the timeline")
+            egui::RichText::new("MEDIA")
+                .small()
+                .strong()
+                .color(TEXT_DIM),
+        );
+        ui.label(
+            egui::RichText::new("Click a card to add it to the timeline")
                 .small()
                 .color(TEXT_DIM),
         );
-        ui.separator();
-        let mut add: Option<usize> = None;
+        ui.add_space(6.0);
         if self.bin.is_empty() {
             ui.add_space(8.0);
             ui.label(
@@ -751,20 +797,55 @@ impl ClipwrightApp {
                     .color(TEXT_DIM),
             );
         }
+        let mut add: Option<usize> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, item) in self.bin.iter().enumerate() {
-                let label = format!(
-                    "{}\n{}  {}",
-                    file_name(&item.path),
-                    fmt_clock(item.info.duration),
-                    resolution_label(&item.info)
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.0), Sense::click());
+                let painter = ui.painter();
+                let fill = if response.hovered() {
+                    CARD_HOVER
+                } else {
+                    CARD_BG
+                };
+                painter.rect_filled(rect, 6.0, fill);
+                let thumb = Rect::from_min_size(rect.min + Vec2::splat(6.0), Vec2::new(94.0, 54.0));
+                match &item.thumb {
+                    Some(texture) => {
+                        painter.image(
+                            texture.id(),
+                            thumb,
+                            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        painter.rect_filled(thumb, 4.0, CANVAS_BG);
+                    }
+                }
+                let tx = thumb.right() + 10.0;
+                painter.text(
+                    Pos2::new(tx, rect.top() + 12.0),
+                    Align2::LEFT_TOP,
+                    truncate(&file_name(&item.path), 22),
+                    FontId::proportional(13.0),
+                    TEXT,
                 );
-                let response = ui
-                    .add(egui::Button::new(label).min_size(Vec2::new(ui.available_width(), 42.0)));
-                let response = response.on_hover_text(item.path.display().to_string());
+                painter.text(
+                    Pos2::new(tx, rect.top() + 34.0),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "{}  ·  {}",
+                        fmt_clock(item.info.duration),
+                        resolution_label(&item.info)
+                    ),
+                    FontId::proportional(11.0),
+                    TEXT_DIM,
+                );
                 if response.clicked() {
                     add = Some(i);
                 }
+                ui.add_space(4.0);
             }
         });
         if let Some(i) = add {
@@ -965,7 +1046,18 @@ impl ClipwrightApp {
                 clip_rect = clip_rect.translate(Vec2::new(move_dx, 0.0));
             }
             let color = CLIP_COLORS[i % CLIP_COLORS.len()];
-            painter.rect_filled(clip_rect, 6.0, color);
+            painter.rect_filled(clip_rect, 3.0, color);
+            let band = Rect::from_min_size(clip_rect.min, Vec2::new(clip_rect.width(), 20.0));
+            painter.rect_filled(
+                band,
+                egui::CornerRadius {
+                    nw: 3,
+                    ne: 3,
+                    sw: 0,
+                    se: 0,
+                },
+                color.gamma_multiply(0.55),
+            );
             let stroke = if self.selected == Some(i) {
                 Stroke::new(2.0, TEXT)
             } else if view.missing {
@@ -974,7 +1066,7 @@ impl ClipwrightApp {
                 Stroke::NONE
             };
             if stroke != Stroke::NONE {
-                painter.rect_stroke(clip_rect, 6.0, stroke, egui::StrokeKind::Inside);
+                painter.rect_stroke(clip_rect, 3.0, stroke, egui::StrokeKind::Inside);
             }
             let max_chars = ((clip_rect.width() - 12.0) / 7.0).max(0.0) as usize;
             let label = if view.missing {
@@ -987,18 +1079,18 @@ impl ClipwrightApp {
             };
             if max_chars >= 3 {
                 painter.text(
-                    clip_rect.left_top() + Vec2::new(6.0, 6.0),
+                    clip_rect.left_top() + Vec2::new(7.0, 3.0),
                     Align2::LEFT_TOP,
                     label,
                     FontId::proportional(12.0),
                     TEXT,
                 );
                 painter.text(
-                    clip_rect.left_top() + Vec2::new(6.0, 22.0),
-                    Align2::LEFT_TOP,
+                    clip_rect.right_bottom() - Vec2::new(7.0, 5.0),
+                    Align2::RIGHT_BOTTOM,
                     fmt_clock(view.duration),
                     FontId::proportional(11.0),
-                    TEXT.gamma_multiply(0.7),
+                    TEXT.gamma_multiply(0.85),
                 );
             }
         }
