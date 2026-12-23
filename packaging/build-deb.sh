@@ -19,6 +19,17 @@ install -Dm644 docs/PLAN.md "$STAGE/usr/share/doc/clipwright/PLAN.md"
 gzip -9n -c packaging/changelog > "$STAGE/usr/share/doc/clipwright/changelog.gz"
 install -Dm644 packaging/copyright "$STAGE/usr/share/doc/clipwright/copyright"
 
+# Depend on the exact shared libraries this binary was linked against, as
+# found on the build machine. A binary built on one distribution will not run
+# against another distribution's FFmpeg, so build the package where you install it.
+SHLIBS_DIR="$(mktemp -d)"
+trap 'rm -rf "$SHLIBS_DIR"' EXIT
+(cd "$SHLIBS_DIR" && mkdir -p debian && touch debian/control)
+LIBDEPS="$(cd "$SHLIBS_DIR" && dpkg-shlibdeps -O -e"$STAGE/usr/bin/clipwright" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')"
+if [ -z "$LIBDEPS" ]; then
+  echo "dpkg-shlibdeps could not determine dependencies" >&2
+  exit 1
+fi
 SIZE_KB="$(du -sk "$STAGE/usr" | cut -f1)"
 mkdir -p "$STAGE/DEBIAN"
 cat > "$STAGE/DEBIAN/control" <<CONTROL
@@ -29,7 +40,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${SIZE_KB}
 Maintainer: Clipwright contributors <noreply@example.invalid>
-Depends: ffmpeg, libavformat60 | libavformat-dev, libavcodec60, libavutil58, libswscale7, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxinerama1
+Depends: ffmpeg, ${LIBDEPS}, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxinerama1
 Homepage: https://github.com/kdev636/IMovie
 Description: free, open-source video editor
  Clipwright is a desktop video editor for Linux. It has a media bin, a
