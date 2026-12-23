@@ -50,9 +50,81 @@ const MIN_ZOOM: f32 = 10.0;
 const MAX_ZOOM: f32 = 240.0;
 const PREVIEW_MAX: (f64, f64) = (960.0, 540.0);
 
-const RESOLUTIONS: [(&str, u32, u32); 2] = [("720p", 1280, 720), ("1080p", 1920, 1080)];
+const ASPECTS: [(&str, u32, u32); 3] = [
+    ("16:9", 1920, 1080),
+    ("9:16", 1080, 1920),
+    ("1:1", 1080, 1080),
+];
 const FRAME_RATES: [u32; 4] = [24, 25, 30, 60];
 const LOUDNESS_TARGET: f64 = -16.0;
+
+/// A step in a look: an effect id and the parameter values to set on it.
+type Step = (&'static str, &'static [(&'static str, f64)]);
+
+/// One-click looks for the Effects tab: (name, description, steps).
+const LOOKS: &[(&str, &str, &[Step])] = &[
+    (
+        "Punchy",
+        "More contrast and colour",
+        &[("color", &[("contrast", 1.25), ("saturation", 1.35)])],
+    ),
+    (
+        "Soft light",
+        "Lifted shadows, gentle contrast",
+        &[("color", &[("brightness", 0.06), ("contrast", 0.9)])],
+    ),
+    (
+        "Black and white",
+        "Removes all colour",
+        &[("color", &[("saturation", 0.0)])],
+    ),
+    (
+        "Vintage",
+        "Faded colour, film grain and a vignette",
+        &[
+            ("color", &[("saturation", 0.7), ("gamma", 1.1)]),
+            ("grain", &[]),
+            ("vignette", &[]),
+        ],
+    ),
+    (
+        "Dreamy",
+        "Soft blur with a brighter image",
+        &[("blur", &[]), ("color", &[("brightness", 0.05)])],
+    ),
+    (
+        "Corner shade",
+        "A vignette that draws the eye inward",
+        &[("vignette", &[])],
+    ),
+];
+
+/// Tabs in the left panel.
+#[derive(Clone, Copy, PartialEq)]
+enum LeftTab {
+    Media,
+    Titles,
+    Effects,
+    Transitions,
+}
+
+impl LeftTab {
+    const ALL: [LeftTab; 4] = [
+        LeftTab::Media,
+        LeftTab::Titles,
+        LeftTab::Effects,
+        LeftTab::Transitions,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            LeftTab::Media => "Media",
+            LeftTab::Titles => "Titles",
+            LeftTab::Effects => "Effects",
+            LeftTab::Transitions => "Transitions",
+        }
+    }
+}
 
 /// Sets the look used across the app.
 pub fn apply_theme(ctx: &egui::Context) {
@@ -147,6 +219,7 @@ pub struct ClipwrightApp {
     export: Option<ExportJob>,
     title_text: String,
     loudness_on: bool,
+    left_tab: LeftTab,
     status: String,
 }
 
@@ -172,6 +245,7 @@ impl ClipwrightApp {
             export: None,
             title_text: "Title".into(),
             loudness_on: false,
+            left_tab: LeftTab::Media,
             status: "Import video, or drop it here. Click a card to add it to the main track, or use + overlay."
                 .into(),
         }
@@ -811,78 +885,27 @@ impl ClipwrightApp {
                 egui::RichText::new("Clipwright")
                     .strong()
                     .color(ACCENT)
-                    .size(16.0),
+                    .size(17.0),
             );
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut self.project.name).desired_width(170.0))
+                .on_hover_text("Project name");
             ui.separator();
-            if ui.button("New").clicked() {
-                self.new_project();
+            ui.label(egui::RichText::new("Frame").color(TEXT_DIM));
+            for (label, w, h) in ASPECTS {
+                let active = self.project.width == w && self.project.height == h;
+                if ui
+                    .selectable_label(active, label)
+                    .on_hover_text("Frame shape for the movie")
+                    .clicked()
+                    && !active
+                {
+                    self.project.width = w;
+                    self.project.height = h;
+                    self.preview_key = None;
+                    self.set_status(format!("Frame set to {label}."));
+                }
             }
-            if ui.button("Open").clicked() {
-                self.open_project();
-            }
-            if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
-                self.apply(Cmd::Save);
-            }
-            ui.separator();
-            if ui.button("Import").clicked() {
-                self.import_dialog();
-            }
-            let can_export =
-                self.export.is_none() && !self.editor.timeline().main_indices().is_empty();
-            if ui
-                .add_enabled(can_export, egui::Button::new("Export MP4"))
-                .clicked()
-            {
-                self.start_export();
-            }
-            ui.checkbox(&mut self.loudness_on, "Normalise to -16 LUFS")
-                .on_hover_text("EBU R128 loudness for the export");
-            ui.separator();
-            if ui
-                .add_enabled(self.editor.can_undo(), egui::Button::new("Undo"))
-                .on_hover_text("Ctrl+Z")
-                .clicked()
-            {
-                self.apply(Cmd::Undo);
-            }
-            if ui
-                .add_enabled(self.editor.can_redo(), egui::Button::new("Redo"))
-                .on_hover_text("Ctrl+Shift+Z")
-                .clicked()
-            {
-                self.apply(Cmd::Redo);
-            }
-            ui.separator();
-            if ui.button("Split").on_hover_text("S").clicked() {
-                self.apply(Cmd::Split);
-            }
-            if ui.button("Delete").on_hover_text("Delete").clicked() {
-                self.apply(Cmd::DeleteSelected);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Project");
-            ui.add(egui::TextEdit::singleline(&mut self.project.name).desired_width(160.0));
-            ui.separator();
-            let (res_label, _, _) = RESOLUTIONS
-                .iter()
-                .find(|(_, w, h)| *w == self.project.width && *h == self.project.height)
-                .copied()
-                .unwrap_or(RESOLUTIONS[1]);
-            egui::ComboBox::from_id_salt("resolution")
-                .selected_text(res_label)
-                .show_ui(ui, |ui| {
-                    for (label, w, h) in RESOLUTIONS {
-                        if ui
-                            .selectable_label(self.project.width == w, label)
-                            .clicked()
-                        {
-                            self.project.width = w;
-                            self.project.height = h;
-                            self.preview_key = None;
-                        }
-                    }
-                });
             egui::ComboBox::from_id_salt("fps")
                 .selected_text(format!("{} fps", self.project.fps))
                 .show_ui(ui, |ui| {
@@ -897,22 +920,32 @@ impl ClipwrightApp {
                     }
                 });
             ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.title_text).desired_width(120.0));
-            if ui
-                .button("Add title")
-                .on_hover_text("Adds a title card to the end of the main track")
-                .clicked()
-            {
-                let text = self.title_text.clone();
-                let index = self.editor.add_title(&text, 3.0);
-                self.selected = Some(index);
-                self.set_status("Added a 3 s title card.");
+            if ui.button("New").clicked() {
+                self.new_project();
             }
-            if ui.button("Add colour card").clicked() {
-                let index = self.editor.add_solid("black", 3.0);
-                self.selected = Some(index);
-                self.set_status("Added a 3 s black card.");
+            if ui.button("Open").clicked() {
+                self.open_project();
             }
+            if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
+                self.apply(Cmd::Save);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_export =
+                    self.export.is_none() && !self.editor.timeline().main_indices().is_empty();
+                let export =
+                    egui::Button::new(egui::RichText::new("Export").strong().color(Color32::BLACK))
+                        .fill(ACCENT)
+                        .min_size(Vec2::new(104.0, 30.0));
+                if ui
+                    .add_enabled(can_export, export)
+                    .on_hover_text("Render an MP4 file")
+                    .clicked()
+                {
+                    self.start_export();
+                }
+                ui.checkbox(&mut self.loudness_on, "Even volume (-16 LUFS)")
+                    .on_hover_text("Normalise loudness in the export");
+            });
         });
     }
 
@@ -1016,6 +1049,159 @@ impl ClipwrightApp {
 
     // ----- inspector ---------------------------------------------------------
 
+    fn left_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for tab in LeftTab::ALL {
+                ui.selectable_value(&mut self.left_tab, tab, tab.label());
+            }
+        });
+        ui.separator();
+        match self.left_tab {
+            LeftTab::Media => {
+                let import = egui::Button::new("+ Import media")
+                    .min_size(Vec2::new(ui.available_width(), 30.0));
+                if ui.add(import).clicked() {
+                    self.import_dialog();
+                }
+                self.media_bin(ui);
+            }
+            LeftTab::Titles => self.titles_tab(ui),
+            LeftTab::Effects => self.effects_tab(ui),
+            LeftTab::Transitions => self.transitions_tab(ui),
+        }
+    }
+
+    fn selected_clip(&self) -> Option<usize> {
+        self.selected
+            .filter(|&i| i < self.editor.timeline().clips.len())
+    }
+
+    fn titles_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.label("Title text");
+        ui.add(egui::TextEdit::singleline(&mut self.title_text).desired_width(f32::INFINITY));
+        ui.add_space(8.0);
+        let width = ui.available_width();
+        if ui
+            .add(egui::Button::new("Add title card (3 s)").min_size(Vec2::new(width, 30.0)))
+            .clicked()
+        {
+            let text = self.title_text.clone();
+            let index = self.editor.add_title(&text, 3.0);
+            self.selected = Some(index);
+            self.set_status("Added a title card to the end of the main track.");
+        }
+        if ui
+            .add(egui::Button::new("Add black card (3 s)").min_size(Vec2::new(width, 30.0)))
+            .clicked()
+        {
+            let index = self.editor.add_solid("black", 3.0);
+            self.selected = Some(index);
+            self.set_status("Added a black card to the end of the main track.");
+        }
+    }
+
+    fn effects_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        let Some(index) = self.selected_clip() else {
+            ui.label("Select a clip on the timeline, then pick a look.");
+            return;
+        };
+        ui.label(
+            egui::RichText::new(
+                "Click a look for the selected clip. Fine-tune it in the Inspector.",
+            )
+            .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        for &(name, hint, steps) in LOOKS {
+            let (rect, response) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+            let fill = if response.hovered() {
+                CARD_HOVER
+            } else {
+                CARD_BG
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, 8.0, fill);
+            painter.text(
+                rect.left_top() + Vec2::new(12.0, 10.0),
+                Align2::LEFT_TOP,
+                name,
+                FontId::proportional(14.0),
+                TEXT,
+            );
+            painter.text(
+                rect.left_top() + Vec2::new(12.0, 30.0),
+                Align2::LEFT_TOP,
+                hint,
+                FontId::proportional(11.0),
+                TEXT_DIM,
+            );
+            if response.clicked() {
+                self.apply_look(index, name, steps);
+            }
+            ui.add_space(6.0);
+        }
+    }
+
+    fn apply_look(&mut self, index: usize, name: &str, steps: &[Step]) {
+        for (id, params) in steps {
+            let effect = match self.editor.add_effect(index, id) {
+                Ok(e) => e,
+                Err(err) => {
+                    self.set_status(err.to_string());
+                    return;
+                }
+            };
+            for (param, value) in params.iter() {
+                let v = effects::clamp_to_spec(id, param, *value);
+                self.editor.set_param_untracked(index, effect, param, v);
+            }
+        }
+        self.set_status(format!("Applied the {name} look."));
+    }
+
+    fn transitions_tab(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        let Some(index) = self.selected_clip() else {
+            ui.label("Select a clip that follows another clip on the main track.");
+            return;
+        };
+        ui.label(
+            egui::RichText::new("Click a transition to play it into the selected clip.")
+                .color(TEXT_DIM),
+        );
+        ui.add_space(6.0);
+        let width = ui.available_width();
+        for &(kind, name) in TRANSITIONS.iter() {
+            if ui
+                .add(egui::Button::new(name).min_size(Vec2::new(width, 30.0)))
+                .clicked()
+            {
+                let transition = Transition {
+                    kind: kind.to_string(),
+                    duration: 1.0,
+                };
+                match self.editor.set_transition(index, Some(transition)) {
+                    Ok(()) => self.set_status(format!("Added the {name} transition.")),
+                    Err(e) => self.set_status(format!("Transition: {e}")),
+                }
+            }
+        }
+        ui.add_space(6.0);
+        if ui
+            .add(egui::Button::new("Remove transition").min_size(Vec2::new(width, 30.0)))
+            .clicked()
+        {
+            match self.editor.set_transition(index, None) {
+                Ok(()) => self.set_status("Removed the transition."),
+                Err(e) => self.set_status(format!("Transition: {e}")),
+            }
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(
@@ -1027,7 +1213,7 @@ impl ClipwrightApp {
         ui.separator();
         let count = self.editor.timeline().clips.len();
         let Some(index) = self.selected.filter(|&i| i < count) else {
-            ui.label("Select a clip to adjust its effects, transition and sound.");
+            ui.label("Nothing selected. Try this:\n1. Import media in the Media tab.\n2. Click a clip card to add it to the timeline.\n3. Click a clip on the timeline to edit it here.");
             return;
         };
         let tl = self.editor.timeline().clone();
@@ -1336,6 +1522,34 @@ impl ClipwrightApp {
 
     fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            if ui.button("Split").on_hover_text("Split at the playhead (S)").clicked() {
+                self.apply(Cmd::Split);
+            }
+            if ui.button("Trim start").on_hover_text("Trim to the playhead ([)").clicked() {
+                self.apply(Cmd::TrimStart);
+            }
+            if ui.button("Trim end").on_hover_text("Trim to the playhead (])").clicked() {
+                self.apply(Cmd::TrimEnd);
+            }
+            if ui.button("Delete").on_hover_text("Remove the selected clip (Delete)").clicked() {
+                self.apply(Cmd::DeleteSelected);
+            }
+            ui.separator();
+            if ui
+                .add_enabled(self.editor.can_undo(), egui::Button::new("Undo"))
+                .on_hover_text("Ctrl+Z")
+                .clicked()
+            {
+                self.apply(Cmd::Undo);
+            }
+            if ui
+                .add_enabled(self.editor.can_redo(), egui::Button::new("Redo"))
+                .on_hover_text("Ctrl+Shift+Z")
+                .clicked()
+            {
+                self.apply(Cmd::Redo);
+            }
+            ui.separator();
             ui.label("Zoom");
             ui.add(egui::Slider::new(&mut self.zoom, MIN_ZOOM..=MAX_ZOOM).show_value(false));
             ui.separator();
@@ -1720,7 +1934,7 @@ impl eframe::App for ClipwrightApp {
         egui::Panel::left("bin")
             .default_size(240.0)
             .resizable(true)
-            .show(ui, |ui| self.media_bin(ui));
+            .show(ui, |ui| self.left_panel(ui));
         egui::Panel::right("inspector")
             .default_size(300.0)
             .resizable(true)
