@@ -1,0 +1,9 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Clipwright
+Source: https://github.com/kdev636/IMovie
+
+Files: *
+Copyright: Clipwright contributors
+License: NOT-YET-CHOSEN
+ The licence has not been chosen yet. Add a LICENSE file and update this
+ file before distributing the package publicly.

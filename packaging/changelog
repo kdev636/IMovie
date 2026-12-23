@@ -1,0 +1,6 @@
+clipwright (0.1.0-1) unstable; urgency=medium
+
+  * First packaged build: multi-track timeline, effects with keyframes,
+    transitions, overlays, titles, CPU preview and FFmpeg export.
+
+ -- Clipwright contributors <noreply@example.invalid>  Wed, 23 Dec 2026 12:00:00 +0000

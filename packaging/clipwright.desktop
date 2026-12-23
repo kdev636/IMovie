@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Clipwright
+GenericName=Video editor
+Comment=Free, open-source video editor
+Exec=clipwright %F
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=video/mp4;video/quicktime;video/x-matroska;video/webm;
+Keywords=video;editor;movie;
