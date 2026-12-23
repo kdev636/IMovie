@@ -1,3 +1,10 @@
+clipwright (0.2.0-1) unstable; urgency=medium
+
+  * Audio lane under the video: sound files, waveforms, sound in the preview
+    and export. Simpler layout with tabs for media, titles, effects and transitions.
+
+ -- Clipwright contributors <noreply@example.invalid>  Wed, 23 Dec 2026 12:00:00 +0000
+
 clipwright (0.1.0-1) unstable; urgency=medium
 
   * First packaged build: multi-track timeline, effects with keyframes,
